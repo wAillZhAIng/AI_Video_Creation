@@ -14,6 +14,7 @@ import logging
 import re
 import sys
 import time
+from pathlib import Path
 from PIL import Image
 from sqlalchemy import func, select
 from sqlalchemy.orm.attributes import flag_modified
