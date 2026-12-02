@@ -262,7 +262,7 @@ def classify_shot_risk(
 
     is_high = bool(has_product and reasons)
     if base_width > base_height:
-        hi_w, hi_h = 1344, 768
+        hi_w, hi_h = 1248, 704
     elif base_width == base_height:
         hi_w, hi_h = 1024, 1024
     else:
