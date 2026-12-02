@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import math
 from dataclasses import asdict, dataclass
-from app.services.resilience import strip_global_schedule_noise
+from app.services.resilience import filter_global_context_for_shot, strip_global_schedule_noise
 
 
 SHOT_HEADER = re.compile(
@@ -505,7 +505,8 @@ class DeterministicScriptParser(ScriptParser):
             visual, ["暖冷混合照明", "暖色室内灯光", "写实电影灯光", "自然光", "柔光", "日光", "路灯"]
         )
 
-        full_visual = f"{visual}\n全局一致设定：{global_context}".strip() if global_context else visual
+        scoped_global = filter_global_context_for_shot(global_context, shot_order=order, shot_text=visual) if global_context else ""
+        full_visual = f"{visual}\n全局一致设定：{scoped_global}".strip() if scoped_global else visual
 
         return ParsedShot(
             order=order,

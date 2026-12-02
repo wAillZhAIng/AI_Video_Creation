@@ -423,9 +423,9 @@ def pick_next_weighted_slot(
 
 _GLOBAL_NOISE_LINE_RE = re.compile(
     r"^\s*(?:"
-    r"(?:0?[1-4]\s*(?:锁定层|替换层|逐镜头提示词|全片约束))"
-    r"|(?:[1-9]\.\s*(?:原视频复刻要求|复刻原则|人物替换|产品与道具替换|场景与光线替换|摄影机机位适配))"
-    r"|(?:镜头总数量|视频画幅及分辨率|镜头切换时间点|原视频整体节奏|复刻原则|原视频是唯一的镜头与动作参考依据)"
+    r"(?:0?[1-4]\s*(?:整体设定|锁定层|替换层|逐镜头提示词|全片约束))"
+    r"|(?:[1-9]\.\s*(?:原视频基础参数|原视频复刻要求|复刻原则|人物替换|产品与道具替换|场景与光线替换|摄影机机位适配))"
+    r"|(?:镜头总数量|视频画幅及分辨率|镜头切换时间点|原视频整体节奏|复刻原则|原视频是唯一的镜头与动作参考依据|原视频为唯一|一切构图与动作节点|视频（)"
     r"|(?:-\s*(?:分镜顺序保持一致|景别保持一致|摄影机机位高度保持一致|运镜轨迹保持一致|人物动作保持一致|动作因果关系保持一致|音效节奏保持一致|不增加、不删减、不重新设计镜头))"
     r"|(?:\d{2}:\d{2}\s*[-–—]\s*\d{2}:\d{2}\s*/)"
     r")",
@@ -435,6 +435,13 @@ _INLINE_TIMELINE_LIST_RE = re.compile(
     r"镜头切换时间点[：:].*?(?:\n|$)",
     re.IGNORECASE,
 )
+_SHOT_SCOPE_TAG_RE = re.compile(
+    r"[（(]\s*镜头\s*(\d+)(?:\s*[-–—~至]\s*(\d+))?\s*[）)]"
+)
+_PACKAGING_PROP_RE = re.compile(r"(?:包装|收纳盒|翻盖盒|礼盒|黑盒|纸盒|海绵槽|EVA海绵|开箱)", re.IGNORECASE)
+_SHOT_MENTIONS_BOX_RE = re.compile(r"(?:盒|箱|包装|海绵|开箱)", re.IGNORECASE)
+_REMOTE_CLAUSE_RE = re.compile(r"配套[^。；;\n]*?遥控器[^。；;\n]*")
+_REF_IMAGE_CALLOUT_RE = re.compile(r"严格(?:按照|遵循)参考图[\d、,，\s及原片]*[—\-–：:]*")
 
 
 def strip_global_schedule_noise(text: str, *, max_chars: int = 900) -> str:
@@ -450,10 +457,8 @@ def strip_global_schedule_noise(text: str, *, max_chars: int = 900) -> str:
             continue
         if _GLOBAL_NOISE_LINE_RE.match(stripped):
             continue
-        # Drop lines listing multiple timestamps like 00:00-00:05 / 00:05-00:07 / ...
         if len(re.findall(r"\b\d{1,2}:\d{2}\s*[-–—]\s*\d{1,2}:\d{2}\b", stripped)) >= 2:
             continue
-        # Drop lines that explicitly talk about multiple other shots ("镜头1与5...镜头2、3、4...")
         if len(re.findall(r"镜头\s*\d+", stripped)) >= 2:
             continue
         kept.append(stripped)
@@ -461,3 +466,46 @@ def strip_global_schedule_noise(text: str, *, max_chars: int = 900) -> str:
     if max_chars > 0 and len(result) > max_chars:
         result = result[:max_chars].rsplit("\n", 1)[0].strip() or result[:max_chars].strip()
     return result
+
+
+def filter_global_context_for_shot(global_context: str, *, shot_order: int, shot_text: str = "") -> str:
+    """Filter global context to prevent cross-shot character/packaging/prop leakage.
+
+    1. Lines tagged with a specific shot range like `(镜头1)` or `（镜头2-4）` are kept ONLY
+       when `shot_order` falls within that range.
+    2. Packaging/box prop clauses (`黑盒内嵌黑EVA海绵槽`, `包装及辅助道具`) are dropped unless
+       `shot_text` actually mentions a box/packaging/unboxing, preventing boxes from appearing
+       on bicycles or in outdoor riding shots.
+    3. Remote-control clauses (`配套...遥控器`) are dropped unless `shot_text` mentions `遥控`.
+    """
+    raw = (global_context or "").strip()
+    if not raw:
+        return ""
+    shot_has_box = bool(_SHOT_MENTIONS_BOX_RE.search(shot_text or ""))
+    shot_has_remote = "遥控" in (shot_text or "")
+    kept: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m_scope = _SHOT_SCOPE_TAG_RE.search(stripped)
+        if m_scope:
+            start_s = int(m_scope.group(1))
+            end_s = int(m_scope.group(2) or start_s)
+            if not (start_s <= shot_order <= end_s):
+                continue
+        cleaned = _REF_IMAGE_CALLOUT_RE.sub("", stripped).strip()
+        if not shot_has_remote and _REMOTE_CLAUSE_RE.search(cleaned):
+            cleaned = _REMOTE_CLAUSE_RE.sub("", cleaned).strip(" ；;，,")
+        if not shot_has_box and _PACKAGING_PROP_RE.search(cleaned):
+            # Split by semicolon to keep non-packaging props (e.g. bicycle) while dropping box clauses
+            prefix_match = re.match(r"^([^：:]+[：:])\s*(.*)$", cleaned)
+            prefix = prefix_match.group(1) if prefix_match else ""
+            body = prefix_match.group(2) if prefix_match else cleaned
+            kept_clauses = [c.strip() for c in re.split(r"[；;]+", body) if c.strip() and not _PACKAGING_PROP_RE.search(c)]
+            if not kept_clauses:
+                continue
+            cleaned = f"{prefix}{'；'.join(kept_clauses)}" if prefix and not _PACKAGING_PROP_RE.search(prefix) else "；".join(kept_clauses)
+        if cleaned:
+            kept.append(cleaned)
+    return "\n".join(kept).strip()

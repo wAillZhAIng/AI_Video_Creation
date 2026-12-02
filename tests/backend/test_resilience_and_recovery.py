@@ -199,3 +199,34 @@ def test_classify_shot_risk_ignores_global_spec_and_never_uses_max():
     assert wide["tier"] == "standard"
     assert wide["recommended_steps"] == 4
     assert wide["recommended_ref_image_size"] == "match"
+
+
+def test_filter_global_context_for_shot_stops_cross_shot_box_and_character_leak():
+    global_ctx = """人物身份：纯正欧美白人
+痛点骑行者（镜头1）：22岁欧美女性，穿美式燕麦色宽松连帽卫衣
+安装测试者（镜头2-4）：27岁欧美男性，穿美式深海军蓝骑行服
+产品外观：严格按照参考图3——磨砂黑多边形斜角ABS机身；配套参考图3盾形三键无线遥控器
+包装及辅助道具（美标化）：黑盒内嵌黑EVA海绵槽（仅印纯英文“TURN SIGNAL”）；天青绿美式公路自行车"""
+
+    shot7 = res.filter_global_context_for_shot(
+        global_ctx,
+        shot_order=7,
+        shot_text="波特兰市中心斑马线十字路口，25岁欧美女性深梅紫骑行服左转，尾灯投射橙色箭头",
+    )
+    assert "痛点骑行者" not in shot7
+    assert "安装测试者" not in shot7
+    assert "黑盒" not in shot7 and "EVA" not in shot7
+    assert "遥控器" not in shot7
+    assert "参考图3" not in shot7
+    assert "天青绿美式公路自行车" in shot7
+    assert "磨砂黑多边形斜角ABS机身" in shot7
+
+    shot2 = res.filter_global_context_for_shot(
+        global_ctx,
+        shot_order=2,
+        shot_text="双手打开黑色翻盖盒，取出尾灯与无线遥控器",
+    )
+    assert "安装测试者" in shot2
+    assert "痛点骑行者" not in shot2
+    assert "黑盒" in shot2
+    assert "遥控器" in shot2
