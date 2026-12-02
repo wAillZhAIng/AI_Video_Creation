@@ -143,7 +143,20 @@ async def poll_job(settings, session_factory, job_id):
         if time.time()-since<30:
             return
         missing_file.unlink(missing_ok=True)
-        result.update(status='unknown',error='连续 30 秒未在 ComfyUI 队列或历史中找到任务；原任务 ID 保留，可重新核查或人工确认')
+        if direct_h3:
+            from app.services.resilience import fetch_comfy_boot_token, has_comfy_restarted
+            recorded_token = (job.parameters_json or {}).get('comfy_boot_token')
+            current_token = await fetch_comfy_boot_token(settings.comfyui_base_url)
+            if has_comfy_restarted(recorded_token, current_token):
+                result.update(
+                    status='failed',
+                    error_code='comfyui_restarted_retryable',
+                    error='检测到 ComfyUI 已重启且原任务已清空（boot_token 变化），已安全转入自动重试',
+                )
+            else:
+                result.update(status='unknown',error='连续 30 秒未在 ComfyUI 队列或历史中找到任务；原任务 ID 保留，可重新核查或人工确认')
+        else:
+            result.update(status='unknown',error='连续 30 秒未在 ComfyUI 队列或历史中找到任务；原任务 ID 保留，可重新核查或人工确认')
     elif missing_file.exists():
         missing_file.unlink()
     if direct_h3:
@@ -296,8 +309,15 @@ async def poll_job(settings, session_factory, job_id):
                 job.progress = 1.0
                 job.finished_at = datetime.now(timezone.utc)
         elif job.status == "failed":
-            job.error_code = "comfyui_execution_failed" if job.provider=='comfyui_h3' else 'cloud_video_execution_failed'
-            job.error_message = result.get("error") or ('ComfyUI 任务失败' if job.provider=='comfyui_h3' else '云端视频任务失败')
+            err_text = result.get("error") or ('ComfyUI 任务失败' if job.provider=='comfyui_h3' else '云端视频任务失败')
+            if result.get("error_code") == "comfyui_restarted_retryable":
+                job.error_code = "comfyui_restarted_retryable"
+            elif job.provider == 'comfyui_h3':
+                from app.services.resilience import is_oom_error
+                job.error_code = "comfyui_oom_retryable" if is_oom_error(err_text) else "comfyui_execution_failed"
+            else:
+                job.error_code = 'cloud_video_execution_failed'
+            job.error_message = err_text
             job.finished_at = datetime.now(timezone.utc)
         elif job.status == 'unknown':
             job.error_code='provider_status_unknown'
@@ -305,8 +325,12 @@ async def poll_job(settings, session_factory, job_id):
             job.finished_at=datetime.now(timezone.utc)
         if previous != job.status:
             session.add(AuditEvent(object_type="generation_job", object_id=job.id, action=job.status, details_json={"provider_job_id": provider_id, "source": "ComfyUI queue/history" if job.provider=='comfyui_h3' else 'cloud provider task status'}))
+        needs_vram_free = (job.provider == 'comfyui_h3' and job.error_code == 'comfyui_oom_retryable')
         if job.status in {'generated','failed','cancelled','unknown'}:_wan_poll_after.pop(job.id,None)
         session.commit()
+    if needs_vram_free:
+        from app.services.resilience import free_comfy_vram
+        await free_comfy_vram(settings.comfyui_base_url)
 
 
 def recheck_cloud_duration_warning(session, settings, video):
@@ -437,3 +461,50 @@ async def process_video_tick(settings: Settings, session_factory):
     from app.services.revision_postprocess import process_tick as revision_processing_tick
     await revision_processing_tick(settings, session_factory)
     await process_composition(settings, session_factory)
+
+
+async def reconcile_comfy_jobs_on_startup(settings: Settings, session_factory) -> int:
+    """On startup, safely reconcile local ComfyUI unknown/submitting jobs without double-submitting."""
+    from app.services.resilience import fetch_comfy_boot_token, has_comfy_restarted
+    current_token = await fetch_comfy_boot_token(settings.comfyui_base_url)
+    provider = ComfyUIH3Provider(settings)
+    recovered = 0
+    with session_factory() as session:
+        candidates = list(
+            session.scalars(
+                select(GenerationJob).where(
+                    GenerationJob.provider == "comfyui_h3",
+                    GenerationJob.status.in_(["unknown", "submitting"]),
+                )
+            )
+        )
+    for job in candidates:
+        pid = job.provider_job_id
+        recorded_token = (job.parameters_json or {}).get("comfy_boot_token")
+        if pid:
+            try:
+                status_info = await provider.get_job(pid)
+                st = status_info.get("status")
+            except Exception:
+                st = None
+            if st in {"queued", "running", "generated"}:
+                with session_factory() as session:
+                    row = session.get(GenerationJob, job.id)
+                    if row and row.status in {"unknown", "submitting"}:
+                        row.status = "running"
+                        row.error_code = None
+                        row.error_message = "启动对账已找回 ComfyUI 原任务，继续接收成果（零重复生成）"
+                        session.commit()
+                        recovered += 1
+                continue
+        if has_comfy_restarted(recorded_token, current_token) or (not pid and current_token):
+            with session_factory() as session:
+                row = session.get(GenerationJob, job.id)
+                if row and row.status in {"unknown", "submitting"}:
+                    row.status = "failed"
+                    row.error_code = "comfyui_restarted_retryable"
+                    row.error_message = "启动对账确认 ComfyUI 已重启且原任务丢失，已自动转入安全重试"
+                    row.finished_at = datetime.now(timezone.utc)
+                    session.commit()
+                    recovered += 1
+    return recovered

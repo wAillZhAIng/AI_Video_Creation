@@ -1334,6 +1334,7 @@ async def generate_for_shot(
     if accepted.metadata.get('workflow_sha256'):
         job.parameters_json={**job.parameters_json,
             'actual_workflow_sha256':accepted.metadata['workflow_sha256'],
+            **({'comfy_boot_token': accepted.metadata['comfy_boot_token']} if accepted.metadata.get('comfy_boot_token') else {}),
             **({'workflow_template_sha256': accepted.metadata['workflow_template_sha256']}
                if accepted.metadata.get('workflow_template_sha256') else {}),
             'actual_reference_uploads':accepted.metadata.get('reference_uploads',[]),

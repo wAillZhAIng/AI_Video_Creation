@@ -41,7 +41,7 @@ def configured_motion_reference_values(session, shot):
     return copy.deepcopy(get_preferences(session, shot.project_id)["reference_video_defaults"])
 
 
-def resolve_motion_references(session, settings, shot, values=None):
+def resolve_motion_references(session, settings, shot, values=None, *, max_slice_seconds: float | None = None):
     """Freeze source identity and the full selected time range for one job."""
     if values is None:
         values = configured_motion_reference_values(session, shot)
@@ -109,7 +109,20 @@ def resolve_motion_references(session, settings, shot, values=None):
             all_durs = [float(item.duration_seconds or 3.0) for item in project_shots]
             if not all_durs:
                 all_durs = [float(shot.duration_seconds or 3.0)]
-            eff_start, eff_end, auto_slice_meta = auto_slice_range_for_shot(
+            explicit_ranges = []
+            for project_shot in project_shots:
+                d_row = session.scalar(select(m.ShotDetail).where(m.ShotDetail.shot_id == project_shot.id))
+                prod_json = ((d_row.source_json or {}).get("production") or {}) if d_row else {}
+                tr = prod_json.get("source_time_range")
+                if isinstance(tr, (list, tuple)) and len(tr) == 2:
+                    try:
+                        a_s, b_s = float(tr[0]), float(tr[1])
+                        explicit_ranges.append((a_s, b_s) if math.isfinite(a_s) and math.isfinite(b_s) and b_s > a_s else None)
+                    except (TypeError, ValueError):
+                        explicit_ranges.append(None)
+                else:
+                    explicit_ranges.append(None)
+            slice_kwargs = dict(
                 ffmpeg_path=settings.ffmpeg_path,
                 source_path=source,
                 source_duration=source_duration,
@@ -120,8 +133,16 @@ def resolve_motion_references(session, settings, shot, values=None):
                 shot_duration=float(shot.duration_seconds or 3.0),
                 all_shot_durations=all_durs,
             )
+            if any(x is not None for x in explicit_ranges):
+                slice_kwargs["explicit_ranges"] = explicit_ranges
+            if max_slice_seconds is not None:
+                slice_kwargs["max_slice_seconds"] = float(max_slice_seconds)
+            eff_start, eff_end, auto_slice_meta = auto_slice_range_for_shot(**slice_kwargs)
         except Exception:
             eff_start, eff_end = ref.trim_start_seconds, ref.trim_end_seconds
+
+        if isinstance(auto_slice_meta, dict) and auto_slice_meta.get("strip_reference"):
+            continue
 
         if (
             not math.isfinite(eff_start)
@@ -130,8 +151,11 @@ def resolve_motion_references(session, settings, shot, values=None):
             or eff_end > ref.trim_end_seconds
             or eff_end <= eff_start
         ):
+            max_cap = float(max_slice_seconds or 6.5)
+            if (ref.trim_end_seconds - ref.trim_start_seconds) > max_cap and len(all_durs) > 1:
+                continue
             eff_start, eff_end = ref.trim_start_seconds, ref.trim_end_seconds
-            auto_slice_meta = {"strategy": "invalid_slice_fallback_original", "sliced": False}
+            auto_slice_meta = {"strategy": "invalid_slice_fallback_short", "sliced": False}
 
         selected_duration = eff_end - eff_start
         expected_frames = reference_frame_count(selected_duration)

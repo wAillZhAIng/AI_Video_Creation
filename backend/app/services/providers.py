@@ -575,6 +575,11 @@ class ComfyUIH3Provider:
         if length_path:
             frames = max(5, round(request.duration_seconds * 24))
             self._set_path(prompt, length_path, frames + (5 - frames % 17) % 17)
+        requested_ref_img_sz = str((request.parameters or {}).get("ref_image_size") or "").strip().lower()
+        if requested_ref_img_sz in {"match", "max"}:
+            for _node in prompt.values():
+                if isinstance(_node, dict) and _node.get("class_type") == "MiniMaxH3ReferenceToVideo":
+                    _node.setdefault("inputs", {})["ref_image_size"] = requested_ref_img_sz
         seed_path = metadata.get("seed_path")
         if seed_path and request.seed is not None:
             self._set_path(prompt, seed_path, request.seed)
@@ -713,8 +718,11 @@ class ComfyUIH3Provider:
         if not prompt_id:
             if request.motion_references:raise AppError(502,'motion_submission_unknown','动作参考提交响应缺少任务 ID；保留任务，不自动重发')
             raise AppError(502, "comfyui_invalid_response", "ComfyUI 响应缺少 prompt_id")
+        from app.services.resilience import fetch_comfy_boot_token
+        comfy_boot_token = await fetch_comfy_boot_token(self.settings.comfyui_base_url)
         frozen = request.parameters.get(_NATIVE_WORKFLOW_SNAPSHOT_KEY, {})
         return JobAccepted(str(prompt_id), "queued", metadata={
+            "comfy_boot_token": comfy_boot_token,
             "workflow": metadata.get("name"),
             # This is the exact rendered Comfy prompt (including the selected
             # media slots), while template_sha256 identifies the immutable

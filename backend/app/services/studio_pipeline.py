@@ -889,10 +889,31 @@ async def _video(app, session, settings, run, entry, dispatch):
             from app.services.jobs import recheck_cloud_duration_warning
             recheck_cloud_duration_warning(session,settings,preserved)
         if job.status in {'failed', 'cancelled', 'unknown', 'closed_unknown'}:
+            is_oom = job.status == 'failed' and job.error_code == 'comfyui_oom_retryable'
+            is_restarted = job.status == 'failed' and job.error_code in {'comfyui_restarted_retryable', 'comfyui_interrupted_retryable'}
+            oom_downgrade = None
+            if is_oom:
+                from app.services.resilience import next_oom_downgrade_params
+                cur_oom = dict(entry.get('oom_override') or {})
+                cur_params = {
+                    'oom_downgrade_stage': cur_oom.get('oom_downgrade_stage', 0),
+                    'width': (job.parameters_json or {}).get('width', options.get('width', 576)),
+                    'height': (job.parameters_json or {}).get('height', options.get('height', 1024)),
+                    'steps': (job.parameters_json or {}).get('steps', 4),
+                    'ref_image_size': (job.parameters_json or {}).get('ref_image_size', 'match'),
+                    'has_motion_references': bool((job.parameters_json or {}).get('motion_references') or frozen_references),
+                }
+                oom_downgrade = next_oom_downgrade_params(cur_params)
+                if oom_downgrade:
+                    entry['oom_override'] = oom_downgrade
             retryable = job.status == 'failed' and (
-                job.error_code == 'provider_unavailable' or
-                job.error_code in {'comfyui_execution_failed', 'cloud_video_submit_failed'} and _temporary_failure(job.error_message))
-            _failure(entry, job.error_code or 'video_'+job.status, job.error_message or '视频生成失败', unknown=job.status in {'unknown','closed_unknown'}, transient=retryable, max_retries=options['max_retries']); return
+                is_restarted
+                or (is_oom and oom_downgrade is not None)
+                or job.error_code == 'provider_unavailable'
+                or (job.error_code in {'comfyui_execution_failed', 'cloud_video_submit_failed'} and _temporary_failure(job.error_message))
+            )
+            effective_max_retries = max(int(options.get('max_retries') or 2), 3 if (is_oom or is_restarted) else 0)
+            _failure(entry, job.error_code or 'video_'+job.status, job.error_message or '视频生成失败', unknown=job.status in {'unknown','closed_unknown'}, transient=retryable, max_retries=effective_max_retries); return
         video = session.scalar(select(m.VideoRevision).where(m.VideoRevision.generation_job_id == job.id))
         if not video: raise AppError(409, 'studio_video_output_missing', '任务已结束但没有真实视频记录')
         expected_hash = frozen_generation_inputs_hash(job.parameters_json)
@@ -931,8 +952,47 @@ async def _video(app, session, settings, run, entry, dispatch):
     _, snapshot = _service(session, run, 'video', 'video_generation', shot.id)
     route_parameters=generation_parameters(run,shot)
     width,height=route_parameters['width'],route_parameters['height']
+    quality_overrides=dict(generation_quality_parameters(run,shot))
+    effective_references=copy.deepcopy(frozen_references)
+    if snapshot['provider'] == 'comfyui' and options.get('auto_tier_routing') and not entry.get('oom_override'):
+        from app.services.resilience import classify_shot_risk
+        risk = classify_shot_risk(
+            visual_prompt=shot.visual_prompt or '',
+            action=shot.action or '',
+            scene_title=shot.scene_title or '',
+            camera_move=shot.camera_move or '',
+            has_product=True,
+            base_width=width,
+            base_height=height,
+        )
+        entry['risk_tier'] = risk['tier']
+        if risk['tier'] == 'high':
+            width = risk['recommended_width']
+            height = risk['recommended_height']
+            quality_overrides['steps'] = risk['recommended_steps']
+            quality_overrides['ref_image_size'] = risk['recommended_ref_image_size']
+    if entry.get('oom_override'):
+        oom_ov = entry['oom_override']
+        width = int(oom_ov.get('width') or width)
+        height = int(oom_ov.get('height') or height)
+        if 'steps' in oom_ov:
+            quality_overrides['steps'] = int(oom_ov['steps'])
+        if 'ref_image_size' in oom_ov:
+            quality_overrides['ref_image_size'] = str(oom_ov['ref_image_size'])
+        if oom_ov.get('strip_motion_references'):
+            effective_references = []
+        elif oom_ov.get('max_ref_slice_seconds') and effective_references:
+            cap_s = float(oom_ov['max_ref_slice_seconds'])
+            for _ref in effective_references:
+                _s = float(_ref.get('trim_start_seconds') or 0.0)
+                _e = float(_ref.get('trim_end_seconds') or 0.0)
+                if (_e - _s) > cap_s:
+                    _ref['trim_end_seconds'] = round(_s + cap_s, 3)
     if snapshot['provider'] == 'comfyui' and (width % 32 or height % 32 or max(width, height) > 1344):
         raise AppError(422, 'local_video_dimensions', '本地 H3 宽高必须为32的倍数且不超过1344')
+    carryover_frame = None
+    if options.get('auto_carryover_frame'):
+        carryover_frame = _extract_opportunistic_carryover_frame(session, settings, run, shot)
     attempt=entry['attempts']+1
     entry.pop('retry_after', None)
     entry.update(status='dispatching', attempts=attempt, inputs_hash=current_hash,
@@ -942,8 +1002,9 @@ async def _video(app, session, settings, run, entry, dispatch):
     try:
         job, _ = await generate_for_shot(Request({'type': 'http', 'app': app}), session, shot,
             GenerationRequest(service_id=snapshot['service_id'], model_id=snapshot['model_id'], seed=entry['seed'], prompt_override=options.get('prompt_overrides',{}).get(shot.id),
-            parameters={**route_parameters,'width': width, 'height': height, 'requested_mode': 'real', **generation_quality_parameters(run,shot),
-                        'reference_videos': copy.deepcopy(frozen_references),
+            parameters={**route_parameters,'width': width, 'height': height, 'requested_mode': 'real', **quality_overrides,
+                        **({'carryover_frame_path': carryover_frame} if carryover_frame else {}),
+                        'reference_videos': effective_references,
                         'reference_videos_fingerprint': frozen_reference_fingerprint,
                         'studio_run_id': run.id, 'studio_node_id': entry['id'],
                         'studio_route':copy.deepcopy(_route(run,'video_generation',shot.id)),
@@ -1193,9 +1254,48 @@ async def _advance_pipeline(app, settings, session, run):
     _persist(session, run, nodes)
 
 
+def _extract_opportunistic_carryover_frame(session, settings, run, shot) -> str | None:
+    """Non-blocking (0ms wait) Shot-1 frame lookup for cross-shot continuity."""
+    shot_ids = list((run.snapshot_json or {}).get('shot_ids') or [])
+    if len(shot_ids) < 2 or shot.id == shot_ids[0]:
+        return None
+    first_shot_id = shot_ids[0]
+    first_node = next((n for n in (run.nodes_json or []) if n.get('kind') == 'video' and n.get('target_id') == first_shot_id), None)
+    if not first_node or first_node.get('status') != 'succeeded' or not first_node.get('video_id'):
+        return None
+    video = session.get(m.VideoRevision, first_node['video_id'])
+    if not video or not video.relative_path:
+        return None
+    try:
+        src = safe_media_path(settings.media_root, video.relative_path, must_exist=True)
+        out_dir = Path(settings.media_root) / 'tmp' / 'carryover'
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dest = out_dir / f'{run.id}_{first_shot_id}.jpg'
+        if dest.is_file() and dest.stat().st_size > 1024:
+            return str(dest)
+        import subprocess
+        proc = subprocess.run(
+            [settings.ffmpeg_path, '-nostdin', '-y', '-v', 'error', '-sseof', '-0.3', '-i', str(src), '-frames:v', '1', '-q:v', '3', str(dest)],
+            capture_output=True, timeout=3,
+        )
+        if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 1024:
+            return str(dest)
+    except Exception:
+        return None
+    return None
+
+
 async def studio_worker(app, settings, session_factory):
+    startup_reconciled = False
     while True:
         try:
+            if not startup_reconciled:
+                try:
+                    from app.services.jobs import reconcile_comfy_jobs_on_startup
+                    await reconcile_comfy_jobs_on_startup(settings, session_factory)
+                except Exception:
+                    logging.getLogger(__name__).warning('Startup ComfyUI reconciliation skipped', exc_info=True)
+                startup_reconciled = True
             with session_factory() as session:
                 runs = list(session.scalars(select(StudioRun).where(StudioRun.status.not_in(list(RUN_TERMINAL | {'paused', 'cancelled'}))).order_by(StudioRun.created_at)))
                 for run in runs: await advance_pipeline(app, settings, session, run)

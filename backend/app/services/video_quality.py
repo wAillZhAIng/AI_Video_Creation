@@ -1,5 +1,6 @@
 """Measured full-video processing. Lanczos is ordinary scaling, never AI super-resolution."""
 from __future__ import annotations
+import os
 import asyncio
 import copy
 import hashlib
@@ -391,11 +392,20 @@ def run_render(settings, factory, identifier,gpu_release_evidence=None):
             sr_paths=snapshot['super_resolution']['runtime'];receipt_path=destination.with_suffix('.sr.json')
             if hashlib.sha256(Path(sr_paths['model']).read_bytes()).hexdigest()!=snapshot['super_resolution']['model_sha256']:raise AppError(409,'super_resolution_model_changed','超分模型文件变化，未继续处理')
             if hashlib.sha256(Path(sr_paths['script']).read_bytes()).hexdigest()!=snapshot['super_resolution']['script_sha256']:raise AppError(409,'super_resolution_script_changed','超分执行程序变化，需重新冻结输入')
+            sr_threads=str(min(16,max(4,(os.cpu_count() or 8)//2)))
             command=[sr_paths['python'],sr_paths['script'],'--input',str(source),'--output',str(destination),'--model',sr_paths['model'],
                 '--width',str(target['width']),'--height',str(target['height']),'--ffmpeg',settings.ffmpeg_path,'--ffprobe',settings.ffprobe_path,'--receipt',str(receipt_path),
-                '--crf',str(enc['crf']),'--preset',enc['preset']]
+                '--crf',str(enc['crf']),'--preset',enc['preset'],'--threads',sr_threads,'--timeout','1800']
         process=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=3600,shell=False,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        if process.returncode:raise AppError(502,'quality_encoding_failed','真实FFmpeg处理失败：'+process.stderr[-1800:])
+        if process.returncode:
+            detail=process.stderr[-1800:]
+            if snapshot.get('ai_super_resolution') and not is_seed and receipt_path.is_file():
+                try:
+                    rec_err=json.loads(receipt_path.read_text('utf-8'))
+                    if rec_err.get('error'):
+                        detail=f"{rec_err.get('error_type','Error')}: {rec_err['error']}"[:1800]
+                except Exception:pass
+            raise AppError(502,'quality_encoding_failed','真实FFmpeg处理失败：'+detail)
         if snapshot.get('ai_super_resolution') and not is_seed:
             sr_receipt=json.loads(receipt_path.read_text('utf-8'))
             if sr_receipt.get('model_sha256')!=snapshot['super_resolution']['model_sha256'] or sr_receipt.get('frames_processed')!=original['frames']:
@@ -418,20 +428,29 @@ def run_render(settings, factory, identifier,gpu_release_evidence=None):
             'gpu_release_check':gpu_release_evidence,
             'sha256':digest,'source_preserved':True,'elapsed_seconds':time.monotonic()-started,'command':command,
             'visual_quality':{'status':'human_review_required','score':None,'limits':'分辨率、解码和时序验证不判断脸部身份、动作、闪烁或原生细节质量'}}
-        with factory() as session:
-            item=session.get(QualityRender,identifier); source_video=session.get(m.VideoRevision,item.source_video_id)
-            revision=(session.scalar(select(func.max(m.VideoRevision.revision)).where(m.VideoRevision.shot_id==source_video.shot_id)) or 0)+1
-            video=m.VideoRevision(project_id=source_video.project_id,shot_id=source_video.shot_id,generation_job_id=source_video.generation_job_id,
-                relative_path=relative,revision=revision,review_status='pending',instruction=source_video.instruction,
-                metadata_json={**source_video.metadata_json,'sha256':digest,'width':actual['width'],'height':actual['height'],
-                    'duration_seconds':actual['duration'],'frame_rate':actual['fps'],'file_size':actual['size_bytes'],
-                    'quality':result,'source_video_id':source_video.id,'quality_render_id':identifier})
-            video.metadata_json={**video.metadata_json,'root_source_video_id':snapshot.get('root_source_video_id',source_video.id),'processing_kind':'video_upscale',
-                'processing_chain':[*source_video.metadata_json.get('processing_chain',[]),{'kind':'video_upscale','quality_render_id':identifier,
-                    'method':snapshot['method'],'input_video_id':source_video.id,'input_sha256':snapshot['source_sha256'],'output_sha256':digest}]}
-            session.add(video);session.flush()
-            for check in checks:session.add(m.QualityCheck(video_revision_id=video.id,check_type=check['check_type'],status=check['status'],details_json=check['details']))
-            item.status='generated';item.relative_path=relative;item.video_id=video.id;item.result_json=result;session.commit()
+        def _persist_success(session):
+                item=session.get(QualityRender,identifier); source_video=session.get(m.VideoRevision,item.source_video_id)
+                revision=(session.scalar(select(func.max(m.VideoRevision.revision)).where(m.VideoRevision.shot_id==source_video.shot_id)) or 0)+1
+                video=m.VideoRevision(project_id=source_video.project_id,shot_id=source_video.shot_id,generation_job_id=source_video.generation_job_id,
+                    relative_path=relative,revision=revision,review_status='pending',instruction=source_video.instruction,
+                    metadata_json={**source_video.metadata_json,'sha256':digest,'width':actual['width'],'height':actual['height'],
+                        'duration_seconds':actual['duration'],'frame_rate':actual['fps'],'file_size':actual['size_bytes'],
+                        'quality':result,'source_video_id':source_video.id,'quality_render_id':identifier})
+                video.metadata_json={**video.metadata_json,'root_source_video_id':snapshot.get('root_source_video_id',source_video.id),'processing_kind':'video_upscale',
+                    'processing_chain':[*source_video.metadata_json.get('processing_chain',[]),{'kind':'video_upscale','quality_render_id':identifier,
+                        'method':snapshot['method'],'input_video_id':source_video.id,'input_sha256':snapshot['source_sha256'],'output_sha256':digest}]}
+                session.add(video);session.flush()
+                for check in checks:session.add(m.QualityCheck(video_revision_id=video.id,check_type=check['check_type'],status=check['status'],details_json=check['details']))
+                item.status='generated';item.relative_path=relative;item.video_id=video.id;item.result_json=result;session.commit()
+        for _attempt in range(6):
+            try:
+                with factory() as session:
+                    _persist_success(session)
+                break
+            except Exception as _db_err:
+                if 'locked' not in str(_db_err).lower() or _attempt >= 5:
+                    raise
+                time.sleep(0.3 * (_attempt + 1))
         if sr_receipt and not is_seed:
             # Verification publication is separate from the already successful media result.
             # An unwritable proof file must not turn an existing valid version into "failed".
@@ -448,9 +467,19 @@ def run_render(settings, factory, identifier,gpu_release_evidence=None):
             preserved=safe_media_path(settings.media_root,snapshot['source_relative_path'],must_exist=True)
             preserved=hashlib.sha256(preserved.read_bytes()).hexdigest()==snapshot['source_sha256']
         except Exception:preserved=False
-        with factory() as session:
-            item=session.get(QualityRender,identifier);item.status='queued' if getattr(exc,'native_deferred',False) else 'unknown' if getattr(exc,'native_unknown',False) else 'failed';item.error_message=str(exc)[:2400]
-            item.result_json={'elapsed_seconds':time.monotonic()-started,'source_preserved':preserved,'source_not_modified_by_worker':True,'failure_type':type(exc).__name__};session.commit()
+        def _persist_failure(session):
+                item=session.get(QualityRender,identifier);item.status='queued' if getattr(exc,'native_deferred',False) else 'unknown' if getattr(exc,'native_unknown',False) else 'failed';item.error_message=str(exc)[:2400]
+                item.result_json={'elapsed_seconds':time.monotonic()-started,'source_preserved':preserved,'source_not_modified_by_worker':True,'failure_type':type(exc).__name__};session.commit()
+        for _attempt in range(6):
+            try:
+                with factory() as session:
+                    _persist_failure(session)
+                break
+            except Exception as _db_err:
+                if 'locked' not in str(_db_err).lower() or _attempt >= 5:
+                    logging.getLogger(__name__).exception('Failed persisting quality failure status')
+                    break
+                time.sleep(0.3 * (_attempt + 1))
 
 def recover_interrupted_quality(factory):
     # Previous local process termination is a known encoding interruption, never an AI retry.
