@@ -233,13 +233,14 @@ def next_oom_downgrade_params(current_params: dict[str, Any]) -> dict[str, Any] 
 # ---------------------------------------------------------------------------
 
 _HIGH_RISK_INTERACTION_RE = re.compile(
-    r"(?:手|手指|握持|握住|拿取|拿起|捏|挤压|按压|倾倒|倒入|倒出|倒冰|倒咖啡|吸饮|吸吮|含住|佩戴|戴上|涂抹|拧开|插拔|开合|特写|极近景|微观)",
+    r"(?:手指|手握|双手|右手|左手|握持|握住|拿取|拿起|捏|挤压|按压|倾倒|倒入|倒出|倒冰|倒咖啡|吸饮|吸吮|含住|佩戴|戴上|涂抹|拧开|插拔|开合|特写|极近景|微观)",
     re.IGNORECASE,
 )
 _HIGH_RISK_MATERIAL_RE = re.compile(
-    r"(?:透明|玻璃|高硼硅|空心|液柱|液体|水流|冰块|折射|反光|镜面|金属|logo|商标|文字|刻度|精密|镂空|半透明|灯珠|发光)",
+    r"(?:透明|玻璃|高硼硅|空心|液柱|液体|水流|冰块|冰粒|碎冰|折射|镜面|精密|镂空|半透明)",
     re.IGNORECASE,
 )
+_GLOBAL_SPEC_SPLIT_RE = re.compile(r"(?:全局一致设定[：:]|01\s*整体设定)")
 
 
 def classify_shot_risk(
@@ -252,8 +253,17 @@ def classify_shot_risk(
     base_width: int = 576,
     base_height: int = 1024,
 ) -> dict[str, Any]:
-    """Classify a shot into 'high' vs 'standard' distortion/clipping risk without GPU cost."""
-    combined = "\n".join(filter(None, [scene_title, visual_prompt, action, camera_move]))
+    """Classify a shot into 'high' vs 'standard' distortion/clipping risk without GPU cost.
+
+    IMPORTANT: Keep `recommended_ref_image_size="match"` even for high-risk shots.
+    Using `"max"` in MiniMax H3 disables reference downscaling up to 2048px short edge,
+    which floods 3D attention with ~20x product-image tokens vs the 576x1024 canvas and
+    causes oversized floating product stickers / duplicated geometry. High-risk shots
+    upgrade sampling to 20-step (no 4-step LoRA blur) while keeping `"match"` scale.
+    """
+    local_visual = _GLOBAL_SPEC_SPLIT_RE.split(visual_prompt or "", maxsplit=1)[0]
+    local_action = _GLOBAL_SPEC_SPLIT_RE.split(action or "", maxsplit=1)[0]
+    combined = "\n".join(filter(None, [scene_title, local_visual, local_action, camera_move]))
     reasons: list[str] = []
     if _HIGH_RISK_INTERACTION_RE.search(combined):
         reasons.append("tight_hand_object_interaction")
@@ -261,8 +271,6 @@ def classify_shot_risk(
         reasons.append("complex_transparent_or_fine_material")
 
     is_high = bool(has_product and reasons)
-    # Preserve exact integer aspect ratio (required by Real-ESRGAN 4K source_spec: w*H == h*W)
-    # while upgrading high-risk shots to 20-step (no 4-step LoRA) + ref_image_size='max'.
     if base_width > base_height:
         hi_w, hi_h = 1024, 576
     elif base_width == base_height:
@@ -274,7 +282,7 @@ def classify_shot_risk(
         "tier": "high" if is_high else "standard",
         "reasons": reasons,
         "recommended_steps": 20 if is_high else 4,
-        "recommended_ref_image_size": "max" if is_high else "match",
+        "recommended_ref_image_size": "match",
         "recommended_width": hi_w if is_high else base_width,
         "recommended_height": hi_h if is_high else base_height,
     }

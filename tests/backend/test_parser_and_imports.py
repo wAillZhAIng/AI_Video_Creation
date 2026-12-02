@@ -187,3 +187,18 @@ def test_parser_handles_compact_inline_shots_without_blank_lines() -> None:
     assert "双手捧住鸭蛋捏捏" in result["shots"][0]["visual_prompt"]
     assert "浅鸭蛋青色哑光鸭蛋捏捏" in result["shots"][1]["visual_prompt"]
     assert "严禁出现字幕花字" in result["shots"][0]["negative_prompt"]
+
+
+def test_strip_music_eliminates_electronic_chorus_and_beat_cues():
+    from app.services.parser import strip_music_from_audio_direction
+
+    cases = [
+        ("律动感十足的流行电音副歌推进，路面轮胎滚动沙沙声与夜街车流声", "路面轮胎滚动沙沙声与夜街车流声"),
+        ("音乐高潮踩点收尾，配合清晰转向提示“嘀嘀”声与夜风呼啸声干净收束", "清晰转向提示“嘀嘀”声与夜风呼啸声干净收束"),
+        ("音乐节奏推进，盒盖掀起声与塑料机身拿取轻响", "盒盖掀起声与塑料机身拿取轻响"),
+        ("音乐副歌节奏高昂，轮胎摩擦柏油路声与周边车辆呼啸声", "轮胎摩擦柏油路声与周边车辆呼啸声"),
+        ("音乐踩点收束，搭配清脆转向电子提示音及夜间风声干净结束", "清脆转向电子提示音及夜间风声干净结束"),
+    ]
+    for raw, expected in cases:
+        out = strip_music_from_audio_direction(raw)
+        assert out == expected, f"got {out!r} for {raw!r}"

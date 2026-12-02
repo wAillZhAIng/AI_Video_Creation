@@ -182,10 +182,20 @@ def test_high_risk_shot_classifier():
     hi = res.classify_shot_risk(visual_prompt="近景特写，右手稳握透明高硼硅玻璃杯，咖啡液柱涌满空心把手", has_product=True)
     assert hi["tier"] == "high"
     assert hi["recommended_steps"] == 20
-    assert hi["recommended_ref_image_size"] == "max"
+    assert hi["recommended_ref_image_size"] == "match"
     assert (hi["recommended_width"], hi["recommended_height"]) == (576, 1024)
 
     std = res.classify_shot_risk(visual_prompt="加州上午户外住宅庭院远景空镜，阳光柔和", has_product=True)
     assert std["tier"] == "standard"
     assert std["recommended_steps"] == 4
     assert std["recommended_ref_image_size"] == "match"
+
+
+def test_classify_shot_risk_ignores_global_spec_and_never_uses_max():
+    wide = res.classify_shot_risk(
+        visual_prompt="美国市中心斑马线十字路口，中景跟拍骑行者夜骑左转\n全局一致设定：安装测试者手握遥控器与透明灯罩",
+        has_product=True,
+    )
+    assert wide["tier"] == "standard"
+    assert wide["recommended_steps"] == 4
+    assert wide["recommended_ref_image_size"] == "match"
