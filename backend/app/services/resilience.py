@@ -261,12 +261,14 @@ def classify_shot_risk(
         reasons.append("complex_transparent_or_fine_material")
 
     is_high = bool(has_product and reasons)
+    # Preserve exact integer aspect ratio (required by Real-ESRGAN 4K source_spec: w*H == h*W)
+    # while upgrading high-risk shots to 20-step (no 4-step LoRA) + ref_image_size='max'.
     if base_width > base_height:
-        hi_w, hi_h = 1248, 704
+        hi_w, hi_h = 1024, 576
     elif base_width == base_height:
         hi_w, hi_h = 1024, 1024
     else:
-        hi_w, hi_h = 768, 1344
+        hi_w, hi_h = 576, 1024
 
     return {
         "tier": "high" if is_high else "standard",

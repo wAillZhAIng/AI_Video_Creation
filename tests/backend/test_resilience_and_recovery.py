@@ -183,7 +183,7 @@ def test_high_risk_shot_classifier():
     assert hi["tier"] == "high"
     assert hi["recommended_steps"] == 20
     assert hi["recommended_ref_image_size"] == "max"
-    assert (hi["recommended_width"], hi["recommended_height"]) == (768, 1344)
+    assert (hi["recommended_width"], hi["recommended_height"]) == (576, 1024)
 
     std = res.classify_shot_risk(visual_prompt="加州上午户外住宅庭院远景空镜，阳光柔和", has_product=True)
     assert std["tier"] == "standard"
