@@ -236,3 +236,15 @@ def test_aivc_defaults_enable_pre_gen_guardrails_without_auto_vlm_qa():
     from app.schemas_studio import PipelineStart
     cfg = PipelineStart()
     assert cfg.auto_tier_routing is True
+
+
+def test_blackout_or_no_product_shot_strips_global_character_and_product_context():
+    assert res.is_no_product_or_blackout_shot("场景：极简纯黑收尾空间。产品状态：无产品出镜，纯黑收束节奏。") is True
+    assert res.is_no_product_or_blackout_shot("近景特写，男性单手举杯吸饮冰咖啡") is False
+    global_ctx = "人物身份：36岁欧美男性\n产品外观：透明直筒玻璃杯\n场景地点：奥斯汀公寓阳台"
+    out = res.filter_global_context_for_shot(
+        global_ctx,
+        shot_order=6,
+        shot_text="场景：极简纯黑收尾空间。画面内容：保持纯黑静止收尾。产品状态：无产品出镜。",
+    )
+    assert out == ""

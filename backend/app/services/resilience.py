@@ -468,6 +468,17 @@ def strip_global_schedule_noise(text: str, *, max_chars: int = 900) -> str:
     return result
 
 
+_NO_PRODUCT_OR_BLACKOUT_RE = re.compile(
+    r"(?:无产品出镜|无产品展示|纯黑定格|全黑定格|纯黑收尾|全黑收尾|纯黑画幅|全黑画幅|黑屏收尾|黑底收尾|极简纯黑)",
+    re.IGNORECASE,
+)
+
+
+def is_no_product_or_blackout_shot(text: str) -> bool:
+    """Return True when a shot explicitly specifies a blackout / no-product outro."""
+    return bool(_NO_PRODUCT_OR_BLACKOUT_RE.search(text or ""))
+
+
 def filter_global_context_for_shot(global_context: str, *, shot_order: int, shot_text: str = "") -> str:
     """Filter global context to prevent cross-shot character/packaging/prop leakage.
 
@@ -478,6 +489,8 @@ def filter_global_context_for_shot(global_context: str, *, shot_order: int, shot
        on bicycles or in outdoor riding shots.
     3. Remote-control clauses (`配套...遥控器`) are dropped unless `shot_text` mentions `遥控`.
     """
+    if is_no_product_or_blackout_shot(shot_text):
+        return ""
     raw = (global_context or "").strip()
     if not raw:
         return ""
