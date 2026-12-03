@@ -354,7 +354,14 @@ def parse_project(project_id: str, session: Session = Depends(get_db)) -> dict[s
     project = required(session, Project, project_id, "项目")
     if not project.source_text.strip():
         raise AppError(422, "empty_script", "项目没有可解析的原始脚本")
-    parsed = DeterministicScriptParser().parse(project.source_text)
+    from app.services.script_normalizer import resolve_script_parse
+    parsed = resolve_script_parse(
+        session,
+        project.source_text,
+        max_shot_seconds=None,
+        allow_llm_fallback=True,
+        strict_multishot_guard=False,
+    )
     current = latest_script(session, project_id)
     revision = (current.revision + 1) if current else 1
     script = ScriptRevision(project_id=project_id, revision=revision, parsed_json=parsed, raw_text=project.source_text, status="draft")

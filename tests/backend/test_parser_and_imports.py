@@ -189,6 +189,64 @@ def test_parser_handles_compact_inline_shots_without_blank_lines() -> None:
     assert "严禁出现字幕花字" in result["shots"][0]["negative_prompt"]
 
 
+def test_parser_isolates_sync_sfx_and_postamble_constraints_without_leaking_music():
+    from app.services.parser import strip_music_from_audio_direction
+
+    raw = """==================================================
+01 整体设定（原视频复刻规则）
+==================================================
+1. 原视频基础参数
+- 视频总时长：17.0s
+- 镜头总数量：2个镜头
+- 视频画幅及分辨率：9:16 竖屏，1080x1920
+- 原视频整体节奏：货车盲区痛点引入—夜路实测（随123 BPM欧美流行女声节拍切镜）
+==================================================
+02 替换层（允许修改的内容）
+==================================================
+- 产品名称：TURNSIGNAL Bike Turn Signal Light。
+==================================================
+03 逐镜头提示词（执行层）
+==================================================
+镜头1（0.0-4.0秒）：
+- 场景：波士顿近郊微湿沥青社区街道。
+- 画面内容：男孩骑童车急刹停稳。
+- 同步音效：123 BPM欧美流行女声配乐起奏，同步货车沉重柴油机轰鸣、气刹排气声及童车急刹摩擦声。
+镜头2（4.0-6.3秒）：
+- 场景：波士顿夜间十字路口。
+- 画面内容：尾灯地面投射橙色双箭头。
+- 同步音效：123 BPM流行女声配乐于5.0s自然提前收尾，留出1秒真实夜路微风与童车胎噪。
+==================================================
+04 全片约束（最终质量控制）
+==================================================
+1. 参数约束：严格锁定总时长17.0s。
+5. 音频约束：保留123 BPM F大调欧美流行女声配乐，刹车音效同步。
+6. 禁止事项：严禁生成文字贴片与汉字乱码。
+"""
+    result = DeterministicScriptParser().parse(raw)
+    assert len(result["shots"]) == 2
+    s1, s2 = result["shots"]
+    assert "123 BPM" not in s1["visual_prompt"]
+    assert "同步音效" not in s1["visual_prompt"]
+    assert "123 BPM" not in s2["visual_prompt"]
+    assert "音频约束" not in s2["visual_prompt"]
+    assert "严禁生成文字贴片与汉字乱码" in s1["negative_prompt"]
+    assert "严禁生成文字贴片与汉字乱码" in s2["negative_prompt"]
+    assert strip_music_from_audio_direction(s1["audio_direction"]) == "货车沉重柴油机轰鸣、气刹排气声及童车急刹摩擦声"
+    assert strip_music_from_audio_direction(s2["audio_direction"]) == "真实夜路微风与童车胎噪"
+    assert strip_music_from_audio_direction("纯粹无配乐的清脆咔嚓裂壳声，无BGM") == "清脆咔嚓裂壳声"
+
+
+def test_music_cues_ignores_negated_bgm_phrases():
+    from types import SimpleNamespace
+    from app.services.music_cues import _inferred_audio_music
+
+    shots = [
+        SimpleNamespace(id="s1", audio_direction="00:00-00:03轻柔美式英语ASMR耳语，同步清脆裂壳声，无BGM"),
+        SimpleNamespace(id="s2", audio_direction="纯粹无配乐的清脆咔嚓裂壳声与泡沫挤压声"),
+    ]
+    assert _inferred_audio_music(shots) == []
+
+
 def test_strip_music_eliminates_electronic_chorus_and_beat_cues():
     from app.services.parser import strip_music_from_audio_direction
 
@@ -202,3 +260,52 @@ def test_strip_music_eliminates_electronic_chorus_and_beat_cues():
     for raw, expected in cases:
         out = strip_music_from_audio_direction(raw)
         assert out == expected, f"got {out!r} for {raw!r}"
+def test_parse_bracketed_mmss_inline_and_multiline_subfields() -> None:
+    raw = """脚本一：纽约曼哈顿精英投行分析师的深夜高强度解压实录
+物理与硬性规范
+产品本体必须严格还原参考图中的圣诞主题脆皮捏捏乐三件套规格。
+严禁出现任何可食用吞咽动作或暗示。
+场景设定 纽约曼哈顿中城办公室桌面，深夜11点45分。
+人物设定
+28岁美国白人男性（Marcus），身穿深海军蓝西装。
+技术参数与禁止项
+拍摄参数：iPhone 16 Pro 竖屏（9:16）手持拍摄。
+禁止项：严禁水印、穿模及任何人工背景音乐。
+【00:00-00:03】 – 摄影与构图: 第一人称俯拍极近景特写镜头。 – 视觉与动作: 双手托住姜饼人脆皮捏捏乐并按压裂开。 – 照明与氛围: 冷白台灯主光。 – 音频与文字: 清脆的“咔嚓-噼啪”碎裂声。
+【00:03-00:06】 – 摄影与构图: 俯拍中近景镜头。 – 视觉与动作: 手指轻敲红色展示礼盒。 – 照明与氛围: 自然室内光。 – 音频与文字: 清脆纸盒敲击声。
+【00:06-00:10】
+– 摄影与构图: 微距特写镜头。
+– 视觉与动作: 双手拇指按压雪花脆皮外壳。
+– 照明与氛围: 柔和侧光。
+– 音频与文字: 密集高频脆壳碎裂声。
+[00:10-00:13] - 摄影与构图: 掌心特写。 - 视觉与动作: 单手握拳碾碎残余脆壳。 - 照明与氛围: 暖光轮廓。 - 音频与文字: 厚实揉泥声。
+(00:13-00:15) 结尾展示
+– 视觉与动作: 镜头横移扫过桌面展示盒。
+"""
+    parsed = DeterministicScriptParser().parse(raw, max_shot_seconds=8.0, target_subshot_seconds=5.0)
+    assert parsed["warnings"] == []
+    assert parsed["title"] == "纽约曼哈顿精英投行分析师的深夜高强度解压实录"
+    assert len(parsed["shots"]) == 5
+    assert [s["duration_seconds"] for s in parsed["shots"]] == [3.0, 3.0, 4.0, 3.0, 2.0]
+    assert parsed["shot_time_ranges"] == [
+        [0.0, 3.0],
+        [3.0, 6.0],
+        [6.0, 10.0],
+        [10.0, 13.0],
+        [13.0, 15.0],
+    ]
+    shot1 = parsed["shots"][0]
+    assert shot1["aspect_ratio"] == "9:16"
+    assert "第一人称俯拍极近景特写镜头" in shot1["camera_move"]
+    assert "冷白台灯主光" in shot1["lighting"]
+    assert "咔嚓-噼啪" in shot1["audio_direction"]
+    assert "咔嚓-噼啪" not in shot1["visual_prompt"]
+    assert "全局一致设定：" in shot1["visual_prompt"]
+    assert "纽约曼哈顿中城办公室桌面" in shot1["visual_prompt"]
+    assert "Marcus" in shot1["visual_prompt"]
+    assert "可食用吞咽" in shot1["negative_prompt"]
+    assert "水印" in shot1["negative_prompt"]
+    shot3 = parsed["shots"][2]
+    assert "微距特写镜头" in shot3["camera_move"]
+    assert "密集高频脆壳碎裂声" in shot3["audio_direction"]
+    assert parsed["shots"][4]["scene_title"] == "结尾展示"

@@ -35,8 +35,8 @@ _SILENCE = re.compile(
 _LOWER = re.compile(r'压低音乐|压低配乐|配乐压低|音乐压低|降低(?:音乐|配乐)|duck(?: the)? (?:music|score)', re.I)
 _EFFECT = re.compile(r'气流声|环境声|底噪|摩擦声|摩擦\s*ASMR|音效|room tone|ambience|foley|sound effects?', re.I)
 _MUSIC_HINT = re.compile(
-    r'背景音乐|配乐|音乐|bgm|score|soundtrack|鼓点|节拍|旋律|电子|合成器|流行|拉丁|车库|house|pop|'
-    r'jazz|lo[- ]?fi|hip[- ]?hop|edm|synth', re.I,
+    r'背景音乐|配乐|音乐|\bbgm\b|\bscore\b|\bsoundtrack\b|鼓点|节拍|旋律|电子|合成器|流行|拉丁|车库|'
+    r'\b(?:house\s+music|deep\s+house|pop\s+music|pop\s+song|indie\s+pop|synth[- ]?pop|jazz|lo[- ]?fi|hip[- ]?hop|edm|synth)\b', re.I,
 )
 
 
@@ -155,7 +155,8 @@ def _inferred_audio_music(shots):
         if not raw or _SILENCE.match(raw) or not _MUSIC_HINT.search(raw):
             continue
         parts = [part.strip() for part in re.split(r'[。；，,;\n]+', raw) if part.strip()]
-        music = [part for part in parts if _MUSIC_HINT.search(part)] or [raw]
+        negated = re.compile(r'无(?:背景)?(?:音乐|配乐|bgm)|纯粹无(?:配乐|音乐)|全程无(?:配乐|音乐|bgm)|no\s+(?:background\s+)?music|no\s+bgm', re.I)
+        music = [part for part in parts if _MUSIC_HINT.search(part) and not negated.search(part)]
         for part in music:
             if part not in directions:
                 directions.append(part)

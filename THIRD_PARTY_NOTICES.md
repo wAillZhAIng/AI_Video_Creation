@@ -6,9 +6,7 @@
 
 以下文件包含 Comfy-Org 官方模板或由其节点图修改的接口图：
 
-- `workflows/h3_r2v_official_ui.json`
 - `workflows/h3_r2v_character_v1.json`
-- `workflows/arcreel_minimax_h3_r2v.endpoint.json`（保留已有兼容文件名）
 
 来源：[Comfy-Org/workflow_templates](https://github.com/Comfy-Org/workflow_templates/tree/e7cd011d4ded3411c2f481200544f0be6fdc962e)，固定提交 `e7cd011d4ded3411c2f481200544f0be6fdc962e`。完整 MIT 版权声明见 `licenses/Comfy-Org-workflow-templates-MIT.txt`。接口图调整了输入图像、提示词和保存文件名前缀；其运行节点来自官方模板。另一个独立的 ArcReel 项目及其代码没有打包在本仓库中。
 

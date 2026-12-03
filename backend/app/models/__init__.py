@@ -29,6 +29,7 @@ from .character_reference import CharacterReferenceAsset,CharacterReferenceSet
 from .product_library import Product,ProductImage,ProjectProductBinding,ShotProductBinding,ProjectProductionPreference
 from .voice_library import VoiceLibraryAsset
 from .reference_video import ReferenceVideo,ProjectReferenceVideo,VideoAnalysis,StyleProfile
+from .script_cache import ScriptParseCache
 
 __all__ = [
     "Approval",

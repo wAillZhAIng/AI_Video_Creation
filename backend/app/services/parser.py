@@ -6,31 +6,39 @@ from dataclasses import asdict, dataclass
 from app.services.resilience import filter_global_context_for_shot, strip_global_schedule_noise
 
 
-SHOT_HEADER = re.compile(
-    r"^\s*(?:分镜|镜头)\s*(\d+)\s*[：:]\s*(.*?)(?:[（(]\s*(\d+(?:\.\d+)?)\s*秒\s*[)）])?\s*$"
-)
 FIELD_LINE = re.compile(r"^\s*([^：:]{1,20})[：:]\s*(.*)$")
 
-_TIME_RANGE_INNER = r"(\d+(?:\.\d+)?)\s*(?:秒|s|S)?\s*[-–—~～到至]\s*(\d+(?:\.\d+)?)\s*(?:秒|s|S)?"
+_TIME_TOKEN = r"(?:\d{1,2}:\d{2}(?:\.\d+)?|\d+(?:\.\d+)?)"
+_TIME_RANGE_INNER = rf"({_TIME_TOKEN})\s*(?:秒|s|S)?\s*[-–—~～到至]\s*({_TIME_TOKEN})\s*(?:秒|s|S)?"
 _SINGLE_DUR_INNER = r"(\d+(?:\.\d+)?)\s*(?:秒|s|S)"
 
 _SHOT_PAREN_FIRST = re.compile(
     rf"^(?:分镜|镜头)\s*(\d+)\s*[（(]\s*(?:{_TIME_RANGE_INNER}|{_SINGLE_DUR_INNER})\s*[)）]\s*(?:([：:])\s*)?(.*)$"
 )
 _SHOT_COLON_FIRST = re.compile(r"^(?:分镜|镜头)\s*(\d+)\s*[：:]\s*(.*)$")
+_BRACKET_TIME_HEADER = re.compile(
+    rf"^(?:【\s*{_TIME_RANGE_INNER}\s*】|\[\s*{_TIME_RANGE_INNER}\s*\]|[（(]\s*{_TIME_RANGE_INNER}\s*[)）])\s*(?:([：:\-–—|｜])\s*)?(.*)$"
+)
 _TRAILING_TIME_PAREN = re.compile(
     rf"[（(]\s*(?:{_TIME_RANGE_INNER}|{_SINGLE_DUR_INNER})\s*[)）]\s*$"
 )
 _LEADING_TIME_RANGE = re.compile(rf"^{_TIME_RANGE_INNER}(?:\s+(.*))?$")
 
+_SCRIPT_TITLE_LINE = re.compile(r"^\s*脚本\s*[一二三四五六七八九十百千\d]+\s*[：:]\s*(.+)$")
 _GLOBAL_HEADER_LINE = re.compile(r"^\s*(?:【\s*(?:全局设定|全局锚点|全局规则|通用设定)\s*】|(?:全局设定|全局锚点)\s*[：:])\s*(.*)$")
+_STANDALONE_GLOBAL_SECTION_RE = re.compile(
+    r"^\s*(物理与硬性规范|硬性规范|产品规范|场景设定|人物设定|角色设定|技术参数与禁止项|技术参数|拍摄规范)(?:\s+(.*))?$"
+)
 _POSTAMBLE_HEADER_LINE = re.compile(
     r"^\s*(?:\d{1,2}\s+)?(?:全片约束|最终质量控制|质量控制|禁止事项|全片禁止|全局禁止|音频约束)(?:[（(][^）)]*[)）])?\s*$"
     r"|^\s*【\s*(?:全片约束|最终质量控制|质量控制|禁止事项|全片禁止|全局禁止)\s*】\s*$"
 )
 _SECTION_DIVIDER_LINE = re.compile(r"^\s*(?:【[^】]*(?:分镜|镜头|脚本)[^】]*】|-{3,}|={3,})\s*$")
 _ASPECT_RATIO_RE = re.compile(r"\b(9:16|16:9|1:1)\b")
-_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-•*▪▫]\s+)")
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-–—•*▪▫]\s+)")
+_INLINE_SUBFIELD_SPLIT_RE = re.compile(
+    r"\s+[–—\-|｜]\s+(?=[^：:\s–—\-|｜0-9，。！？；“”\"'()（）]{1,16}\s*[：:])"
+)
 
 _LEGACY_META_KEYS = {"项目标题", "内容类型", "统一主角", "统一画面风格"}
 _NEGATIVE_KEYS = ("负面提示词", "禁止项", "质量与禁止项", "禁止事项", "禁止")
@@ -40,6 +48,8 @@ _AUDIO_KEYS = (
     "声音",
     "音效",
     "音频",
+    "音频与文字",
+    "音频与字幕",
     "音频约束",
     "声音设计",
     "音效设计",
@@ -102,10 +112,13 @@ def strip_music_from_audio_direction(text: str) -> str:
         kept.append(clause)
     return "，".join(dict.fromkeys(kept))
 _DIALOGUE_KEYS = ("台词", "对话")
-_CAMERA_KEYS = ("运镜", "运镜/衔接", "运镜与衔接", "运镜与光线", "景别与运镜")
-_LIGHTING_KEYS = ("光线", "光线与产品细节", "光线/产品细节", "光线与音效", "运镜与光线")
+_CAMERA_KEYS = ("摄影与构图", "运镜", "运镜/衔接", "运镜与衔接", "运镜与光线", "景别与运镜")
+_LIGHTING_KEYS = ("照明与氛围", "光线", "光线与产品细节", "光线/产品细节", "光线与音效", "运镜与光线")
 _VISUAL_PRIORITY_KEYS = ("画面提示词", "画面", "提示词")
 _RICH_VISUAL_KEYS = (
+    "摄影与构图",
+    "视觉与动作",
+    "照明与氛围",
     "景别与机位",
     "景别/机位",
     "景别与运镜",
@@ -152,16 +165,44 @@ class ParsedShot:
     aspect_ratio: str = "9:16"
 
 
+def _parse_time_token(token: str | None) -> float | None:
+    if token is None:
+        return None
+    raw = token.strip()
+    if not raw:
+        return None
+    if ":" in raw:
+        parts = raw.split(":")
+        try:
+            if len(parts) == 2:
+                return round(int(parts[0]) * 60 + float(parts[1]), 3)
+            if len(parts) == 3:
+                return round(int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2]), 3)
+        except ValueError:
+            return None
+        return None
+    try:
+        return round(float(raw), 3)
+    except ValueError:
+        return None
+
+
 def _compute_duration(start_s: str | None, end_s: str | None, single_s: str | None, default: float = 5.0) -> float:
-    if start_s is not None and end_s is not None:
-        diff = round(float(end_s) - float(start_s), 3)
+    a_v = _parse_time_token(start_s)
+    b_v = _parse_time_token(end_s)
+    if a_v is not None and b_v is not None:
+        diff = round(b_v - a_v, 3)
         if diff > 0:
             return max(0.25, min(60.0, diff))
-    if single_s is not None:
-        val = round(float(single_s), 3)
-        if val > 0:
-            return max(0.25, min(60.0, val))
+    s_v = _parse_time_token(single_s)
+    if s_v is not None and s_v > 0:
+        return max(0.25, min(60.0, s_v))
     return default
+
+
+def _split_inline_subfields(line: str) -> list[str]:
+    parts = [seg.strip() for seg in _INLINE_SUBFIELD_SPLIT_RE.split(line) if seg.strip()]
+    return parts or [line]
 
 
 def _clean_header_candidate(line: str) -> str:
@@ -175,7 +216,7 @@ def _clean_header_candidate(line: str) -> str:
     return cleaned
 
 
-def _match_shot_header(line: str) -> _HeaderSpec | None:
+def _match_shot_header(line: str, *, fallback_order: int = 1) -> _HeaderSpec | None:
     candidate = _clean_header_candidate(line)
     if not candidate:
         return None
@@ -195,8 +236,8 @@ def _match_shot_header(line: str) -> _HeaderSpec | None:
                 inline_body = rest
             else:
                 title = rest
-        src_s = float(m_paren.group(2)) if m_paren.group(2) is not None else None
-        src_e = float(m_paren.group(3)) if m_paren.group(3) is not None else None
+        src_s = _parse_time_token(m_paren.group(2))
+        src_e = _parse_time_token(m_paren.group(3))
         if src_s is not None and src_e is not None and src_e <= src_s:
             src_s, src_e = None, None
         return _HeaderSpec(order=order, title=title, duration_seconds=duration, inline_body=inline_body, source_start_seconds=src_s, source_end_seconds=src_e)
@@ -212,17 +253,16 @@ def _match_shot_header(line: str) -> _HeaderSpec | None:
         m_trail = _TRAILING_TIME_PAREN.search(tail)
         if m_trail:
             duration = _compute_duration(m_trail.group(1), m_trail.group(2), m_trail.group(3))
-            if m_trail.group(1) is not None and m_trail.group(2) is not None:
-                a_v, b_v = float(m_trail.group(1)), float(m_trail.group(2))
-                if b_v > a_v:
-                    src_s, src_e = a_v, b_v
+            a_v, b_v = _parse_time_token(m_trail.group(1)), _parse_time_token(m_trail.group(2))
+            if a_v is not None and b_v is not None and b_v > a_v:
+                src_s, src_e = a_v, b_v
             tail = tail[: m_trail.start()].strip()
         else:
             m_lead = _LEADING_TIME_RANGE.match(tail)
             if m_lead:
                 duration = _compute_duration(m_lead.group(1), m_lead.group(2), None)
-                a_v, b_v = float(m_lead.group(1)), float(m_lead.group(2))
-                if b_v > a_v:
+                a_v, b_v = _parse_time_token(m_lead.group(1)), _parse_time_token(m_lead.group(2))
+                if a_v is not None and b_v is not None and b_v > a_v:
                     src_s, src_e = a_v, b_v
                 tail = (m_lead.group(3) or "").strip()
         if tail and (len(tail) > 36 and any(p in tail for p in ("。", "；", "，"))):
@@ -231,6 +271,31 @@ def _match_shot_header(line: str) -> _HeaderSpec | None:
         else:
             title = tail or f"分镜 {order}"
         return _HeaderSpec(order=order, title=title, duration_seconds=duration, inline_body=inline_body, source_start_seconds=src_s, source_end_seconds=src_e)
+
+    m_bracket = _BRACKET_TIME_HEADER.match(candidate)
+    if m_bracket:
+        start_tok = m_bracket.group(1) or m_bracket.group(3) or m_bracket.group(5)
+        end_tok = m_bracket.group(2) or m_bracket.group(4) or m_bracket.group(6)
+        a_v, b_v = _parse_time_token(start_tok), _parse_time_token(end_tok)
+        if a_v is not None and b_v is not None and b_v > a_v:
+            order = max(1, int(fallback_order))
+            duration = _compute_duration(start_tok, end_tok, None)
+            rest = (m_bracket.group(8) or "").strip()
+            title = f"镜头 {order}"
+            inline_body = ""
+            if rest:
+                if FIELD_LINE.match(rest) or len(rest) > 24 or any(p in rest for p in ("。", "；", "，", ",", "：", ":")):
+                    inline_body = rest
+                else:
+                    title = rest
+            return _HeaderSpec(
+                order=order,
+                title=title,
+                duration_seconds=duration,
+                inline_body=inline_body,
+                source_start_seconds=a_v,
+                source_end_seconds=b_v,
+            )
 
     return None
 
@@ -251,12 +316,26 @@ def _extract_global_setting(preamble_lines: list[str]) -> tuple[dict[str, str], 
         if ar_match:
             aspect_ratio = ar_match.group(1)
 
+        title_match = _SCRIPT_TITLE_LINE.match(stripped)
+        if title_match and not in_global_section:
+            metadata.setdefault("项目标题", title_match.group(1).strip())
+            continue
+
         g_match = _GLOBAL_HEADER_LINE.match(stripped)
         if g_match:
             in_global_section = True
             rest = g_match.group(1).strip()
             if rest:
                 _classify_global_line(rest, global_lines, negative_parts)
+            continue
+
+        sec_match = _STANDALONE_GLOBAL_SECTION_RE.match(stripped)
+        if sec_match:
+            in_global_section = True
+            sec_heading = sec_match.group(1).strip()
+            sec_rest = (sec_match.group(2) or "").strip()
+            if sec_rest:
+                _classify_global_line(f"{sec_heading}：{sec_rest}", global_lines, negative_parts)
             continue
 
         field = FIELD_LINE.match(_BULLET_PREFIX_RE.sub("", stripped))
@@ -337,7 +416,8 @@ class DeterministicScriptParser(ScriptParser):
         in_postamble = False
 
         for line in lines:
-            header = _match_shot_header(line)
+            next_order = len(blocks) + (2 if current else 1)
+            header = _match_shot_header(line, fallback_order=next_order)
             if header:
                 in_postamble = False
                 if current:
@@ -444,20 +524,23 @@ class DeterministicScriptParser(ScriptParser):
             line = raw_line.strip()
             if not line or _SECTION_DIVIDER_LINE.match(line):
                 continue
-            unbulleted = _BULLET_PREFIX_RE.sub("", line)
-            match = FIELD_LINE.match(unbulleted)
-            if match:
-                active_key = match.group(1).strip()
-                if active_key not in fields:
-                    fields[active_key] = []
-                    field_order.append(active_key)
-                val = match.group(2).strip()
-                if val:
-                    fields[active_key].append(val)
-            else:
-                if active_key not in field_order:
-                    field_order.append(active_key)
-                fields.setdefault(active_key, []).append(unbulleted)
+            for segment in _split_inline_subfields(line):
+                unbulleted = _BULLET_PREFIX_RE.sub("", segment.strip())
+                if not unbulleted:
+                    continue
+                match = FIELD_LINE.match(unbulleted)
+                if match:
+                    active_key = match.group(1).strip()
+                    if active_key not in fields:
+                        fields[active_key] = []
+                        field_order.append(active_key)
+                    val = match.group(2).strip()
+                    if val:
+                        fields[active_key].append(val)
+                else:
+                    if active_key not in field_order:
+                        field_order.append(active_key)
+                    fields.setdefault(active_key, []).append(unbulleted)
 
         def value(*keys: str) -> str:
             for key in keys:
@@ -484,9 +567,9 @@ class DeterministicScriptParser(ScriptParser):
             visual = "\n".join(rich_parts).strip() or narration or title
 
         if not narration:
-            narration = value("画面主体与动作轨迹", "动作轨迹", "画面主体") or visual
+            narration = value("视觉与动作", "画面主体与动作轨迹", "动作轨迹", "画面主体") or visual
 
-        action = value("动作轨迹", "画面主体与动作轨迹", "动作", "剧情") or narration
+        action = value("视觉与动作", "动作轨迹", "画面主体与动作轨迹", "动作", "剧情") or narration
         audio = value(*_AUDIO_KEYS) or value("光线与音效")
         dialogue = value(*_DIALOGUE_KEYS)
 
