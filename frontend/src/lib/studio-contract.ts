@@ -21,8 +21,13 @@ export interface PipelineStart {
   shot_ids?: (string)[] | null;
   prompt_overrides?: Record<string, any>;
   reference_image_ids?: Record<string, any>;
+  reference_video_defaults?: (MotionReferenceInput)[];
+  shot_reference_video_overrides?: Record<string, any>;
   motion_reference_overrides?: Record<string, any>;
   max_retries?: number;
+  force_shot_ids?: (string)[];
+  auto_tier_routing?: boolean;
+  auto_carryover_frame?: boolean;
 }
 
 export interface StudioProject {

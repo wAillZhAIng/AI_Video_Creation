@@ -36,7 +36,7 @@
     "$defs": {
       "MotionReferenceInput": {
         "additionalProperties": false,
-        "description": "An explicit, per-shot permission to use a bounded source segment.",
+        "description": "An explicit, per-shot native Ref2VA source segment.\n\n``motion_references`` remains the persisted field name so prior project\nsnapshots are still readable. Its contents now describe any native video\nreference role; no external analyser or compiler interprets the media.",
         "properties": {
           "video_id": {
             "maxLength": 64,
@@ -65,24 +65,31 @@
             "type": "number"
           },
           "authorized_for_motion": {
+            "default": false,
             "title": "Authorized For Motion",
             "type": "boolean"
           },
+          "authorized_for_reference": {
+            "default": false,
+            "title": "Authorized For Reference",
+            "type": "boolean"
+          },
           "reference_role": {
-            "anyOf": [
-              {
-                "enum": [
-                  "structure",
-                  "action"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
+            "default": "combined",
+            "enum": [
+              "structure",
+              "action",
+              "camera",
+              "style",
+              "combined"
             ],
-            "default": null,
-            "title": "Reference Role"
+            "title": "Reference Role",
+            "type": "string"
+          },
+          "include_audio": {
+            "default": false,
+            "title": "Include Audio",
+            "type": "boolean"
           },
           "target_character_id": {
             "anyOf": [
@@ -104,8 +111,7 @@
           "expected_revision",
           "source_sha256",
           "trim_start_seconds",
-          "trim_end_seconds",
-          "authorized_for_motion"
+          "trim_end_seconds"
         ],
         "title": "MotionReferenceInput",
         "type": "object"
@@ -309,6 +315,25 @@
         "title": "Reference Image Ids",
         "type": "object"
       },
+      "reference_video_defaults": {
+        "items": {
+          "$ref": "#/$defs/MotionReferenceInput"
+        },
+        "maxItems": 3,
+        "title": "Reference Video Defaults",
+        "type": "array"
+      },
+      "shot_reference_video_overrides": {
+        "additionalProperties": {
+          "items": {
+            "$ref": "#/$defs/MotionReferenceInput"
+          },
+          "maxItems": 3,
+          "type": "array"
+        },
+        "title": "Shot Reference Video Overrides",
+        "type": "object"
+      },
       "motion_reference_overrides": {
         "additionalProperties": {
           "items": {
@@ -326,6 +351,23 @@
         "minimum": 0,
         "title": "Max Retries",
         "type": "integer"
+      },
+      "force_shot_ids": {
+        "items": {
+          "type": "string"
+        },
+        "title": "Force Shot Ids",
+        "type": "array"
+      },
+      "auto_tier_routing": {
+        "default": true,
+        "title": "Auto Tier Routing",
+        "type": "boolean"
+      },
+      "auto_carryover_frame": {
+        "default": false,
+        "title": "Auto Carryover Frame",
+        "type": "boolean"
       }
     },
     "title": "PipelineStart",

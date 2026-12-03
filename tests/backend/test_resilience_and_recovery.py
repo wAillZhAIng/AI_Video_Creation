@@ -230,3 +230,9 @@ def test_filter_global_context_for_shot_stops_cross_shot_box_and_character_leak(
     assert "痛点骑行者" not in shot2
     assert "黑盒" in shot2
     assert "遥控器" in shot2
+
+
+def test_aivc_defaults_enable_pre_gen_guardrails_without_auto_vlm_qa():
+    from app.schemas_studio import PipelineStart
+    cfg = PipelineStart()
+    assert cfg.auto_tier_routing is True

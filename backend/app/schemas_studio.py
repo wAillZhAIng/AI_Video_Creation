@@ -30,7 +30,7 @@ class PipelineStart(StudioInput):
     motion_reference_overrides:dict[str,Annotated[list[MotionReferenceInput],Field(max_length=3)]]=Field(default_factory=dict)
     max_retries:int=Field(default=2,ge=0,le=3)
     force_shot_ids:list[str]=Field(default_factory=list)
-    auto_tier_routing:bool=False
+    auto_tier_routing:bool=True
     auto_carryover_frame:bool=False
 
     @model_validator(mode='after')
