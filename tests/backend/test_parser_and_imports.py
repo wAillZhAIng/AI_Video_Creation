@@ -309,3 +309,14 @@ def test_parse_bracketed_mmss_inline_and_multiline_subfields() -> None:
     assert "微距特写镜头" in shot3["camera_move"]
     assert "密集高频脆壳碎裂声" in shot3["audio_direction"]
     assert parsed["shots"][4]["scene_title"] == "结尾展示"
+def test_aspect_ratio_ignores_lighting_ratio_and_reproduction_ratios() -> None:
+    raw = """脚本一：画幅防误判测试
+拍摄参数：4K 竖屏（9:16）手持拍摄。
+- 色温与明暗关系：5200K中性自然日光，高调明亮，光比约1.1:1
+- 产品规范：严格1:1还原参考图外观细节
+【00:00-00:03】 – 视觉与动作: 展示产品外观。
+【00:03-00:06】 – 视觉与动作: 手部按压产品。
+"""
+    parsed = DeterministicScriptParser().parse(raw, max_shot_seconds=8.0, target_subshot_seconds=5.0)
+    assert len(parsed["shots"]) == 2
+    assert [s["aspect_ratio"] for s in parsed["shots"]] == ["9:16", "9:16"]

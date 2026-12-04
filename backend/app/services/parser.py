@@ -34,7 +34,9 @@ _POSTAMBLE_HEADER_LINE = re.compile(
     r"|^\s*【\s*(?:全片约束|最终质量控制|质量控制|禁止事项|全片禁止|全局禁止)\s*】\s*$"
 )
 _SECTION_DIVIDER_LINE = re.compile(r"^\s*(?:【[^】]*(?:分镜|镜头|脚本)[^】]*】|-{3,}|={3,})\s*$")
-_ASPECT_RATIO_RE = re.compile(r"\b(9:16|16:9|1:1)\b")
+_ASPECT_RATIO_RE = re.compile(r"(?<![0-9.])(9:16|16:9|1:1)(?![0-9.])")
+_ASPECT_CONTEXT_RE = re.compile(r"(?:画幅|画面比例|竖屏|横屏|方屏|正方形|aspect|ratio)", re.IGNORECASE)
+_NON_ASPECT_1TO1_RE = re.compile(r"(?:光比|还原|复刻|对比度|配比|比例还原)")
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-–—•*▪▫]\s+)")
 _INLINE_SUBFIELD_SPLIT_RE = re.compile(
     r"\s+[–—\-|｜]\s+(?=[^：:\s–—\-|｜0-9，。！？；“”\"'()（）]{1,16}\s*[：:])"
@@ -314,7 +316,9 @@ def _extract_global_setting(preamble_lines: list[str]) -> tuple[dict[str, str], 
 
         ar_match = _ASPECT_RATIO_RE.search(stripped)
         if ar_match:
-            aspect_ratio = ar_match.group(1)
+            cand_ar = ar_match.group(1)
+            if cand_ar != "1:1" or (_ASPECT_CONTEXT_RE.search(stripped) and not _NON_ASPECT_1TO1_RE.search(stripped)):
+                aspect_ratio = cand_ar
 
         title_match = _SCRIPT_TITLE_LINE.match(stripped)
         if title_match and not in_global_section:
