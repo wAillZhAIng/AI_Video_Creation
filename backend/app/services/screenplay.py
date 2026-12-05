@@ -191,12 +191,36 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         spoken_perf={k:v for k,v in perf.items() if k!='reference_audio_asset_id'}
         performances.append(f'{subject}, {description}, is at {position}. Current action: {action or "no additional movement specified"}. This subject\'s wardrobe only: '+json.dumps(wardrobe,ensure_ascii=False)+'. Independent performance/voice source details: '+json.dumps({**spoken_perf,'voice_profile':voice},ensure_ascii=False))
         language_coverage.append({'actor_id':actor['actor_id'],'identity':coverage,'position_covered':position_covered,'action_covered':action_covered})
+    from app.services.product_continuity import (
+        build_product_definition_line,
+        infer_shot_product_state,
+        should_decouple_product_shape,
+    )
+    raw_product_state = production.get('product_state')
+    shot_product_state = (
+        dict(raw_product_state)
+        if isinstance(raw_product_state, dict)
+        else infer_shot_product_state(shot.visual_prompt or '', shot.action or '', shot.scene_title or '')
+    )
+    decouple_shape = should_decouple_product_shape(shot_product_state)
     for source in product_references:
         reference={**source,'asset_id':source['id'],'asset_type':'product_image','role':'product','picture_index':len(references)+1}
         references.append(reference)
-        definitions.append(f'<Picture {len(references)}> defines only product '+source['product_id']+' ('+source.get('product_name','')+'), purpose '+source.get('purpose','other')+'. Preserve its evidenced shape, proportions, colors, packaging and structural details. These photos are the appearance authority over conflicting generic descriptions. Follow the shot for actions and open/closed state. Do not copy incidental background people or hands, add unsupported accessories, or transfer its appearance to another product. Declared visibility: '+json.dumps(source.get('visible_state',{}),ensure_ascii=False))
-        retention.append(f'<Picture {len(references)}> ([Shot 1] product): preserve the supplied product appearance; exact printed text, trademarks and logo reproduction require visual review or a post-production overlay.')
+        definitions.append(
+            build_product_definition_line(
+                len(references),
+                source,
+                shot_state=shot_product_state,
+            )
+        )
+        if decouple_shape:
+            retention.append(
+                f'<Picture {len(references)}> ([Shot 1] product material identity): preserve color palette, surface texture and material identity only; do not restore intact factory geometry while deforming.'
+            )
+        else:
+            retention.append(f'<Picture {len(references)}> ([Shot 1] product): preserve the supplied product appearance; exact printed text, trademarks and logo reproduction require visual review or a post-production overlay.')
     if product_references:
+        bundle['product_state']=shot_product_state
         bundle['products']=shot_product_snapshot(session,shot)
         bundle['product_appearance_review']={'status':'needs_review','exact_logo_text_verified':False,
             'limitations':['产品参考图已进入实际输入；外观连续性、包装文字与Logo复现仍需人工审核，必要时后期叠加。']}

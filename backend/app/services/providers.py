@@ -349,6 +349,78 @@ def apply_sampling_steps(prompt, metadata, parameters):
     metadata['sampling_receipt'] = {'policy': 'configurable', 'steps': steps, 'source': 'request' if parameters.get('steps') is not None else 'workflow'}
 
 
+def inject_carryover_frame_guide(
+    prompt: dict[str, Any],
+    metadata: dict[str, Any],
+    uploaded_filename: str,
+    *,
+    frame_idx: int = 0,
+    sha256: str = "",
+) -> dict[str, Any] | None:
+    """Wire a native `MiniMaxH3AddGuide` frame anchor between `MiniMaxH3ReferenceToVideo` and `BasicGuider`.
+
+    Preserves `sampling_contract` v1 because `BasicGuider.inputs.conditioning` is
+    explicitly excluded from locked sampler/model/sigma inputs.
+    """
+    h3_ids = [
+        key for key, node in prompt.items()
+        if isinstance(node, dict) and node.get("class_type") == "MiniMaxH3ReferenceToVideo"
+    ]
+    if len(h3_ids) != 1:
+        return None
+    h3_id = h3_ids[0]
+    h3_inputs = prompt[h3_id].get("inputs") or {}
+    vae_link = h3_inputs.get("vae")
+    if not (isinstance(vae_link, list) and len(vae_link) == 2):
+        return None
+
+    guiders = [
+        (key, node)
+        for key, node in prompt.items()
+        if isinstance(node, dict)
+        and node.get("class_type") == "BasicGuider"
+        and isinstance(node.get("inputs"), dict)
+        and node["inputs"].get("conditioning") == [h3_id, 0]
+    ]
+    if not guiders:
+        return None
+
+    load_node_id = "factory_carryover_load_0"
+    guide_node_id = "factory_carryover_guide_0"
+    if load_node_id in prompt or guide_node_id in prompt:
+        raise AppError(422, "carryover_node_collision", "连续锚点节点 ID 冲突，未提交生成")
+
+    prompt[load_node_id] = {
+        "class_type": "LoadImage",
+        "inputs": {"image": uploaded_filename},
+    }
+    prompt[guide_node_id] = {
+        "class_type": "MiniMaxH3AddGuide",
+        "inputs": {
+            "positive": [h3_id, 0],
+            "vae": copy.deepcopy(vae_link),
+            "latent": [h3_id, 1],
+            "image": [load_node_id, 0],
+            "frame_idx": int(frame_idx),
+        },
+    }
+    rewired_guiders = []
+    for g_id, g_node in guiders:
+        g_node["inputs"]["conditioning"] = [guide_node_id, 0]
+        rewired_guiders.append(g_id)
+
+    receipt = {
+        "frame_idx": int(frame_idx),
+        "sha256": sha256,
+        "load_image_node": load_node_id,
+        "guide_node": guide_node_id,
+        "rewired_guiders": rewired_guiders,
+        "actual_uploaded_image": uploaded_filename,
+    }
+    metadata["carryover_guide"] = receipt
+    return receipt
+
+
 @dataclass(slots=True)
 class ProviderHealth:
     provider: str
@@ -629,10 +701,12 @@ class ComfyUIH3Provider:
                                     'character_version_id':ref.get('character_version_id'),'sha256':ref['sha256'],
                                     'workflow_slot':'ref_images.ref_image_'+str(index),'load_image_node':reference_paths[index][0],'actual_uploaded_image':filename})
                 motion_uploads=[]
+                comfy_object_info = None
                 if request.motion_references:
                     if len(request.motion_references)>3:raise AppError(422,'motion_reference_limit','动作参考最多3条')
                     definitions=(await client.get(f"{self.settings.comfyui_base_url}/object_info"))
                     definitions.raise_for_status();nodes=definitions.json()
+                    comfy_object_info = nodes
                     needs_audio=any(bool(ref.get('include_audio')) for ref in request.motion_references)
                     schema_issues = native_video_reference_schema_errors(
                         nodes, reference_count=len(request.motion_references), include_audio=needs_audio,
@@ -686,8 +760,42 @@ class ComfyUIH3Provider:
                         receipt.update(status='uploaded_verified',uploads=motion_uploads,pending_name=None)
                         (logdir/'motion_reference_transfer.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf-8')
                     metadata['motion_reference_uploads']=motion_uploads
+                carryover_receipt = None
+                carryover_raw = str((request.parameters or {}).get("carryover_frame_path") or "").strip()
+                if carryover_raw:
+                    carryover_file = Path(carryover_raw)
+                    if carryover_file.is_file() and carryover_file.stat().st_size > 256:
+                        if comfy_object_info is None:
+                            try:
+                                _defs = await client.get(f"{self.settings.comfyui_base_url}/object_info")
+                                _defs.raise_for_status()
+                                comfy_object_info = _defs.json()
+                            except Exception:
+                                comfy_object_info = {}
+                        if isinstance(comfy_object_info, dict) and "MiniMaxH3AddGuide" in comfy_object_info:
+                            carryover_bytes = carryover_file.read_bytes()
+                            carryover_sha = hashlib.sha256(carryover_bytes).hexdigest()
+                            ext = carryover_file.suffix.lower() if carryover_file.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else ".png"
+                            mime = "image/jpeg" if ext in {".jpg", ".jpeg"} else ("image/webp" if ext == ".webp" else "image/png")
+                            c_resp = await client.post(
+                                f"{self.settings.comfyui_base_url}/upload/image",
+                                files={"image": (f"carryover_{carryover_sha[:16]}{ext}", carryover_bytes, mime)},
+                                data={"type": "input", "subfolder": "video_factory", "overwrite": "false"},
+                            )
+                            c_resp.raise_for_status()
+                            c_uploaded = c_resp.json()
+                            c_filename = "/".join(filter(None, [c_uploaded.get("subfolder"), c_uploaded["name"]]))
+                            carryover_receipt = inject_carryover_frame_guide(
+                                prompt,
+                                metadata,
+                                c_filename,
+                                frame_idx=0,
+                                sha256=carryover_sha,
+                            )
+                        else:
+                            metadata["carryover_guide_skipped"] = "MiniMaxH3AddGuide_unavailable"
                 metadata['reference_uploads']=uploads
-                (logdir/'reference_manifest.json').write_text(json.dumps({'reference_manifest':manifest,'actual_uploads':uploads,'motion_reference_uploads':motion_uploads},ensure_ascii=False,indent=2),encoding='utf-8')
+                (logdir/'reference_manifest.json').write_text(json.dumps({'reference_manifest':manifest,'actual_uploads':uploads,'motion_reference_uploads':motion_uploads,'carryover_guide':carryover_receipt},ensure_ascii=False,indent=2),encoding='utf-8')
                 (logdir / "submitted_prompt.json").write_text(json.dumps({"prompt": prompt, "metadata": metadata}, ensure_ascii=False, indent=2), encoding="utf-8")
                 try:
                     response = await client.post(

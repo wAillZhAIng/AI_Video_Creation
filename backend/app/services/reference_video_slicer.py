@@ -234,12 +234,19 @@ def _safe_clamp(
     bound_end: float,
     source_duration: float,
     apply_guard: bool = True,
+    *,
+    guard_start: bool | None = None,
+    guard_end: bool | None = None,
 ) -> tuple[float, float]:
     """Apply guard margin and strictly clamp within valid non-empty bounds."""
     orig_start, orig_end = start, end
-    if apply_guard and (end - start) >= 1.2:
-        start += GUARD_MARGIN_SECONDS
-        end -= GUARD_MARGIN_SECONDS
+    g_start = apply_guard if guard_start is None else guard_start
+    g_end = apply_guard if guard_end is None else guard_end
+    if (end - start) >= 1.2:
+        if g_start:
+            start += GUARD_MARGIN_SECONDS
+        if g_end:
+            end -= GUARD_MARGIN_SECONDS
 
     max_end = min(bound_end, max(0.0, source_duration - 0.01))
     if max_end <= bound_start + 0.05:
@@ -284,6 +291,7 @@ def plan_monotonic_shot_slices(
     all_shot_durations: Sequence[float],
     max_slice_seconds: float = MAX_SLICE_SECONDS,
     explicit_ranges: Sequence[tuple[float, float] | None] | None = None,
+    continuity_groups: Sequence[str | None] | None = None,
 ) -> list[tuple[float, float, dict[str, Any]]]:
     """Compute a complete, monotonic, non-overlapping slice plan for every shot.
 
@@ -292,11 +300,18 @@ def plan_monotonic_shot_slices(
     2. Multiple shots mapped to the same scene segment are partitioned sequentially
        without overlap (zero duplicate slices between adjacent shots).
     3. Explicit ranges (from rea-video or script headers) take priority and snap
-       within ±0.6s to nearby scene cuts.
+       within ±0.6s to nearby scene cuts (exterior boundaries only; shared
+       continuity-group interior boundaries stay zero-gap).
     """
     n = len(all_shot_durations)
     if n == 0:
         return []
+    groups: list[str | None] = [
+        (str(continuity_groups[i]).strip() or None)
+        if continuity_groups and i < len(continuity_groups) and continuity_groups[i]
+        else None
+        for i in range(n)
+    ]
     selected_dur = trim_end - trim_start
     durs = [max(0.5, float(d or 2.0)) for d in all_shot_durations]
     total_script = sum(durs)
@@ -369,7 +384,8 @@ def plan_monotonic_shot_slices(
                     )
                     new_start, new_end = _safe_clamp(
                         s_a, s_b, trim_start, trim_end, source_duration,
-                        apply_guard=(pos == 0 or pos == len(shot_indices) - 1) and (s_b - s_a) >= 1.5,
+                        guard_start=(pos == 0) and (s_b - s_a) >= 1.5,
+                        guard_end=(pos == len(shot_indices) - 1) and (s_b - s_a) >= 1.5,
                     )
                     results[idx] = (new_start, new_end, {
                         "strategy": "ffmpeg_scene_cut_subdivided",
@@ -388,19 +404,28 @@ def plan_monotonic_shot_slices(
         if exp is not None:
             e_start, e_end = float(exp[0]), float(exp[1])
             if math.isfinite(e_start) and math.isfinite(e_end) and e_end > e_start:
-                # Snap to nearby scene cut if detected
-                s_a = _snap_to_cuts(max(trim_start, min(e_start, trim_end)), cut_points)
-                s_b = _snap_to_cuts(max(s_a + MIN_RESULT_SECONDS, min(e_end, trim_end)), cut_points)
+                cur_group = groups[idx]
+                prev_same = bool(cur_group and idx > 0 and groups[idx - 1] == cur_group)
+                next_same = bool(cur_group and idx + 1 < n and groups[idx + 1] == cur_group)
+                raw_a = max(trim_start, min(e_start, trim_end))
+                raw_b = max(raw_a + MIN_RESULT_SECONDS, min(e_end, trim_end))
+                # Snap exterior boundaries to nearby scene cuts; keep shared continuity-group edges exact
+                s_a = raw_a if prev_same else _snap_to_cuts(raw_a, cut_points)
+                s_b = raw_b if next_same else _snap_to_cuts(max(s_a + MIN_RESULT_SECONDS, min(e_end, trim_end)), cut_points)
                 if s_b <= s_a + 0.2:
                     s_a, s_b = max(trim_start, e_start), min(trim_end, e_end)
                 s_a, s_b = _clamp_slice_duration(s_a, s_b, max(1.0, durs[idx]), max_slice_seconds)
+                can_guard = (s_b - s_a) >= 1.4
                 new_start, new_end = _safe_clamp(
-                    s_a, s_b, trim_start, trim_end, source_duration, apply_guard=(s_b - s_a) >= 1.4
+                    s_a, s_b, trim_start, trim_end, source_duration,
+                    guard_start=can_guard and not prev_same,
+                    guard_end=can_guard and not next_same,
                 )
                 results[idx] = (new_start, new_end, {
                     "strategy": "explicit_timecode_aligned",
                     "sliced": True,
                     "detected_shots_count": len(in_range),
+                    "continuity_group": cur_group,
                     "original_range": [round(trim_start, 3), round(trim_end, 3)],
                     "sliced_range": [new_start, new_end],
                 })
@@ -441,6 +466,7 @@ def auto_slice_range_for_shot(
     all_shot_durations: list[float],
     max_slice_seconds: float = MAX_SLICE_SECONDS,
     explicit_ranges: Sequence[tuple[float, float] | None] | None = None,
+    continuity_groups: Sequence[str | None] | None = None,
 ) -> tuple[float, float, dict[str, Any]]:
     """Auto-slice a multi-shot reference range to one clean, non-overlapping H3-safe segment.
 
@@ -487,6 +513,7 @@ def auto_slice_range_for_shot(
             all_shot_durations=all_shot_durations,
             max_slice_seconds=max_slice_seconds,
             explicit_ranges=explicit_ranges,
+            continuity_groups=continuity_groups,
         )
         idx = max(0, min(shot_index, len(plan) - 1))
         return plan[idx]
@@ -501,6 +528,7 @@ def auto_slice_range_for_shot(
                 all_shot_durations=all_shot_durations,
                 max_slice_seconds=max_slice_seconds,
                 explicit_ranges=explicit_ranges,
+                continuity_groups=continuity_groups,
             )
             idx = max(0, min(shot_index, len(plan) - 1))
             s, e, meta = plan[idx]

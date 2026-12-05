@@ -313,13 +313,46 @@ def create_pipeline(session, settings, project_id, options, *, prior_quality=Non
             if not any(n['id'] == 'scene:'+key for n in nodes):
                 entry = node('scene', key); entry.update(scene_id=scene.id, entity_id=prod.get('scene_state_id'), route_shot_id=shot.id,
                     route=copy.deepcopy(routes_by_shot[shot.id]['keyframe_image'])); nodes.append(entry)
+    from app.services.product_continuity import infer_sequence_product_states
+
+    explicit_shot_ranges = []
+    explicit_shot_states = []
     for shot in shots:
+        _, _, _, prod, _ = production_context(session, shot)
+        tr = prod.get('source_time_range')
+        explicit_shot_ranges.append(tr if isinstance(tr, (list, tuple)) and len(tr) == 2 else None)
+        ps = prod.get('product_state')
+        explicit_shot_states.append(ps if isinstance(ps, dict) else None)
+    shot_continuity_states = infer_sequence_product_states(
+        shots,
+        time_ranges=explicit_shot_ranges,
+        explicit_metas=explicit_shot_states,
+    )
+    auto_carryover_enabled = bool(raw.get('auto_carryover_frame', False))
+    for shot_idx, shot in enumerate(shots):
         dependencies = ['character:'+p.character_id for p in session.scalars(select(m.ShotCharacter).where(m.ShotCharacter.shot_id == shot.id))]
         if shot.id in scene_ids: dependencies.append('scene:'+scene_ids[shot.id])
         if shot.id not in direct_native_shots:
             entry = node('keyframe', shot.id, dependencies); entry.update(route=copy.deepcopy(routes_by_shot[shot.id]['keyframe_image'])); nodes.append(entry)
             dependencies = ['keyframe:'+shot.id]
-        entry = node('video', shot.id, dependencies); entry.update(route=copy.deepcopy(routes_by_shot[shot.id]['video_generation'])); nodes.append(entry)
+        video_dependencies = list(dependencies)
+        cur_state = shot_continuity_states[shot_idx] if shot_idx < len(shot_continuity_states) else {}
+        cur_group = cur_state.get('continuity_group')
+        carryover_from_shot_id = None
+        if auto_carryover_enabled and cur_group and shot_idx > 0:
+            prev_state = shot_continuity_states[shot_idx - 1]
+            if prev_state.get('continuity_group') == cur_group:
+                prev_shot_id = shots[shot_idx - 1].id
+                video_dep = 'video:' + prev_shot_id
+                if video_dep not in video_dependencies:
+                    video_dependencies.append(video_dep)
+                carryover_from_shot_id = prev_shot_id
+        entry = node('video', shot.id, video_dependencies); entry.update(route=copy.deepcopy(routes_by_shot[shot.id]['video_generation']))
+        if cur_group:
+            entry['continuity_group'] = cur_group
+        if carryover_from_shot_id:
+            entry['carryover_from_shot_id'] = carryover_from_shot_id
+        nodes.append(entry)
         _append_media_nodes(session, shot, nodes, routes_by_shot[shot.id], shot.id in quality_postprocess,raw['dialogue_audio_policy'])
         if shot.id in direct_native_shots:
             for media_node in nodes:
@@ -993,7 +1026,7 @@ async def _video(app, session, settings, run, entry, dispatch):
         raise AppError(422, 'local_video_dimensions', '本地 H3 宽高必须为32的倍数且不超过1344')
     carryover_frame = None
     if options.get('auto_carryover_frame'):
-        carryover_frame = _extract_opportunistic_carryover_frame(session, settings, run, shot)
+        carryover_frame = _extract_opportunistic_carryover_frame(session, settings, run, shot, entry=entry)
     attempt=entry['attempts']+1
     entry.pop('retry_after', None)
     entry.update(status='dispatching', attempts=attempt, inputs_hash=current_hash,
@@ -1255,32 +1288,80 @@ async def _advance_pipeline(app, settings, session, run):
     _persist(session, run, nodes)
 
 
-def _extract_opportunistic_carryover_frame(session, settings, run, shot) -> str | None:
-    """Non-blocking (0ms wait) Shot-1 frame lookup for cross-shot continuity."""
+def _resolve_carryover_source_shot_id(session, run, shot, entry=None) -> str | None:
+    """Return immediate Shot N-1 ID ONLY when Shot N continues Shot N-1 in the same continuity_group."""
+    if isinstance(entry, dict) and entry.get('carryover_from_shot_id'):
+        return str(entry['carryover_from_shot_id'])
     shot_ids = list((run.snapshot_json or {}).get('shot_ids') or [])
-    if len(shot_ids) < 2 or shot.id == shot_ids[0]:
+    if len(shot_ids) < 2 or shot.id not in shot_ids:
         return None
-    first_shot_id = shot_ids[0]
-    first_node = next((n for n in (run.nodes_json or []) if n.get('kind') == 'video' and n.get('target_id') == first_shot_id), None)
-    if not first_node or first_node.get('status') != 'succeeded' or not first_node.get('video_id'):
+    idx = shot_ids.index(shot.id)
+    if idx == 0:
         return None
-    video = session.get(m.VideoRevision, first_node['video_id'])
+    ordered_shots = [s for sid in shot_ids if (s := session.get(m.StoryboardShot, sid)) is not None]
+    if len(ordered_shots) != len(shot_ids):
+        return None
+    from app.services.product_continuity import infer_sequence_product_states
+
+    explicit_ranges = []
+    explicit_states = []
+    for s in ordered_shots:
+        d_row = session.scalar(select(m.ShotDetail).where(m.ShotDetail.shot_id == s.id))
+        prod = ((d_row.source_json or {}).get('production') or {}) if d_row else {}
+        tr = prod.get('source_time_range')
+        explicit_ranges.append(tr if isinstance(tr, (list, tuple)) and len(tr) == 2 else None)
+        ps = prod.get('product_state')
+        explicit_states.append(ps if isinstance(ps, dict) else None)
+    seq_states = infer_sequence_product_states(
+        ordered_shots,
+        time_ranges=explicit_ranges,
+        explicit_metas=explicit_states,
+    )
+    cur_group = seq_states[idx].get('continuity_group')
+    prev_group = seq_states[idx - 1].get('continuity_group')
+    if cur_group and prev_group == cur_group:
+        return shot_ids[idx - 1]
+    return None
+
+
+def _extract_opportunistic_carryover_frame(session, settings, run, shot, entry=None) -> str | None:
+    """Extract Shot N-1's exact final frame for continuity-group frame-0 anchoring (MiniMaxH3AddGuide).
+
+    Only activates for shots sharing a `continuity_group` with Shot N-1 so
+    unrelated hard-cut scenes are never anchored to a previous scene's frame.
+    """
+    prev_shot_id = _resolve_carryover_source_shot_id(session, run, shot, entry=entry)
+    if not prev_shot_id:
+        return None
+    prev_node = next(
+        (n for n in (run.nodes_json or []) if n.get('kind') == 'video' and n.get('target_id') == prev_shot_id),
+        None,
+    )
+    if not prev_node or prev_node.get('status') != 'succeeded' or not prev_node.get('video_id'):
+        return None
+    video = session.get(m.VideoRevision, prev_node['video_id'])
     if not video or not video.relative_path:
         return None
     try:
         src = safe_media_path(settings.media_root, video.relative_path, must_exist=True)
         out_dir = Path(settings.media_root) / 'tmp' / 'carryover'
         out_dir.mkdir(parents=True, exist_ok=True)
-        dest = out_dir / f'{run.id}_{first_shot_id}.jpg'
+        dest = out_dir / f'{run.id}_{prev_shot_id}_{video.id}_last.png'
         if dest.is_file() and dest.stat().st_size > 1024:
             return str(dest)
         import subprocess
-        proc = subprocess.run(
-            [settings.ffmpeg_path, '-nostdin', '-y', '-v', 'error', '-sseof', '-0.3', '-i', str(src), '-frames:v', '1', '-q:v', '3', str(dest)],
-            capture_output=True, timeout=3,
-        )
-        if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 1024:
-            return str(dest)
+        # Extract the literal final frame (overwrite single PNG with last decoded frame from tail window)
+        for seek_tail in ('-0.15', '-0.40'):
+            proc = subprocess.run(
+                [
+                    settings.ffmpeg_path, '-nostdin', '-y', '-v', 'error',
+                    '-sseof', seek_tail, '-i', str(src),
+                    '-vsync', '0', '-update', '1', str(dest),
+                ],
+                capture_output=True, timeout=5,
+            )
+            if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 1024:
+                return str(dest)
     except Exception:
         return None
     return None

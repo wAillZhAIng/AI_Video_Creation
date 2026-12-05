@@ -1134,8 +1134,16 @@ async def generate_for_shot(
             require_project_reference_access(session, shot.project_id, motion_references)
         await asyncio.to_thread(verify_motion_sources,motion_references)
         if frozen_retry_input is None:
+            from app.services.product_continuity import should_decouple_product_shape
+
             motion_inputs_hash=generation_inputs_hash(session,shot)
-            native_constraints = reference_prompt_constraints(motion_references, picture_count=len(references))
+            shot_pstate = (screenplay_snapshot or {}).get('product_state') if isinstance(screenplay_snapshot, dict) else None
+            native_constraints = reference_prompt_constraints(
+                motion_references,
+                picture_count=len(references),
+                deformed_state=should_decouple_product_shape(shot_pstate),
+                has_frame0_anchor=bool((payload.parameters or {}).get('carryover_frame_path')),
+            )
             prompt += '\n\n' + native_constraints
         else:
             native_constraints = frozen_retry_input.get('native_reference_constraints', '')

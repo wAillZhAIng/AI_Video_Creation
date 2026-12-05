@@ -114,6 +114,8 @@ def strip_music_from_audio_direction(text: str) -> str:
         kept.append(clause)
     return "，".join(dict.fromkeys(kept))
 _DIALOGUE_KEYS = ("台词", "对话")
+_STATE_KEYS = ("产品状态", "物品状态", "形变状态")
+_CONTINUITY_KEYS = ("连续组", "连续动作组", "接续组")
 _CAMERA_KEYS = ("摄影与构图", "运镜", "运镜/衔接", "运镜与衔接", "运镜与光线", "景别与运镜")
 _LIGHTING_KEYS = ("照明与氛围", "光线", "光线与产品细节", "光线/产品细节", "光线与音效", "运镜与光线")
 _VISUAL_PRIORITY_KEYS = ("画面提示词", "画面", "提示词")
@@ -460,6 +462,7 @@ class DeterministicScriptParser(ScriptParser):
         clean_global_context = strip_global_schedule_noise(global_context)
         shot_dicts = []
         shot_time_ranges = []
+        explicit_metas = []
         for i, (header, block_lines) in enumerate(blocks):
             shot = self._parse_block(
                 header,
@@ -476,17 +479,27 @@ class DeterministicScriptParser(ScriptParser):
                 else None
             )
             shot_time_ranges.append(tr)
+            explicit_metas.append(self._extract_block_continuity_meta(block_lines))
 
         warnings = [] if has_explicit_headers else ["未发现明确分镜标记，已按段落规则拆分"]
         if max_shot_seconds is not None and max_shot_seconds > 0:
-            shot_dicts, shot_time_ranges, split_count = enforce_max_shot_duration(
+            shot_dicts, shot_time_ranges, split_count, explicit_metas = enforce_max_shot_duration(
                 shot_dicts,
                 shot_time_ranges,
                 max_seconds=float(max_shot_seconds),
                 target_seconds=float(target_subshot_seconds),
+                explicit_metas=explicit_metas,
             )
             if split_count:
                 warnings.append(f"已自动将 {split_count} 个超长分镜拆分为 <= {max_shot_seconds:g}s 子镜")
+
+        from app.services.product_continuity import infer_sequence_product_states
+
+        shot_continuity = infer_sequence_product_states(
+            shot_dicts,
+            time_ranges=shot_time_ranges,
+            explicit_metas=explicit_metas,
+        )
 
         return {
             "parser": "deterministic-v1",
@@ -494,6 +507,7 @@ class DeterministicScriptParser(ScriptParser):
             "metadata": metadata,
             "shots": shot_dicts,
             "shot_time_ranges": shot_time_ranges,
+            "shot_continuity": shot_continuity,
             "warnings": warnings,
         }
 
@@ -559,7 +573,13 @@ class DeterministicScriptParser(ScriptParser):
         else:
             rich_parts: list[str] = []
             for key in field_order:
-                if key in _AUDIO_KEYS or key in _DIALOGUE_KEYS or any(nk in key for nk in _NEGATIVE_KEYS):
+                if (
+                    key in _AUDIO_KEYS
+                    or key in _DIALOGUE_KEYS
+                    or key in _STATE_KEYS
+                    or key in _CONTINUITY_KEYS
+                    or any(nk in key for nk in _NEGATIVE_KEYS)
+                ):
                     continue
                 joined = "\n".join(fields.get(key) or []).strip()
                 if not joined:
@@ -612,6 +632,29 @@ class DeterministicScriptParser(ScriptParser):
         )
 
     @staticmethod
+    def _extract_block_continuity_meta(lines: list[str]) -> dict[str, str]:
+        explicit_state = ""
+        explicit_group = ""
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or _SECTION_DIVIDER_LINE.match(line):
+                continue
+            for segment in _split_inline_subfields(line):
+                unbulleted = _BULLET_PREFIX_RE.sub("", segment.strip())
+                match = FIELD_LINE.match(unbulleted) if unbulleted else None
+                if not match:
+                    continue
+                key = match.group(1).strip()
+                val = match.group(2).strip()
+                if not val:
+                    continue
+                if key in _STATE_KEYS and not explicit_state:
+                    explicit_state = val
+                elif key in _CONTINUITY_KEYS and not explicit_group:
+                    explicit_group = val
+        return {"explicit_state": explicit_state, "explicit_group": explicit_group}
+
+    @staticmethod
     def _first_match(text: str, candidates: list[str]) -> str:
         return next((candidate for candidate in candidates if candidate in text), "")
 
@@ -622,26 +665,35 @@ def enforce_max_shot_duration(
     *,
     max_seconds: float = 8.0,
     target_seconds: float = 5.0,
-) -> tuple[list[dict], list[list[float] | None], int]:
+    explicit_metas: list[dict | None] | None = None,
+):
     """Deterministically subdivide any shot exceeding `max_seconds` into H3-safe sub-shots."""
     safe_max = max(2.0, float(max_seconds))
     safe_target = max(2.0, min(float(target_seconds), safe_max))
     ranges = list(time_ranges) if time_ranges is not None else [None] * len(shots)
     while len(ranges) < len(shots):
         ranges.append(None)
+    metas = list(explicit_metas) if explicit_metas is not None else None
+    if metas is not None:
+        while len(metas) < len(shots):
+            metas.append({})
 
     out_shots: list[dict] = []
     out_ranges: list[list[float] | None] = []
+    out_metas: list[dict] = []
     split_count = 0
 
     for idx, shot in enumerate(shots):
         dur = float(shot.get("duration_seconds") or 5.0)
         tr = ranges[idx]
+        meta = dict(metas[idx] or {}) if metas is not None else {}
         if dur <= safe_max + 1e-6:
             cloned = dict(shot)
             cloned["order"] = len(out_shots) + 1
             out_shots.append(cloned)
             out_ranges.append(tr)
+            if metas is not None:
+                out_metas.append(meta)
             continue
 
         split_count += 1
@@ -651,6 +703,7 @@ def enforce_max_shot_duration(
             parts += 1
             sub_dur = round(dur / parts, 2)
 
+        split_group = str(meta.get("explicit_group") or meta.get("continuity_group") or "").strip() or f"split_shot_{idx + 1}"
         for part_i in range(parts):
             cloned = dict(shot)
             cloned["order"] = len(out_shots) + 1
@@ -663,5 +716,11 @@ def enforce_max_shot_duration(
                 out_ranges.append([round(tr[0] + part_i * span, 3), round(tr[0] + (part_i + 1) * span, 3)])
             else:
                 out_ranges.append(None)
+            if metas is not None:
+                part_meta = dict(meta)
+                part_meta["explicit_group"] = split_group
+                out_metas.append(part_meta)
 
+    if metas is not None:
+        return out_shots, out_ranges, split_count, out_metas
     return out_shots, out_ranges, split_count

@@ -71,6 +71,8 @@ def reference_prompt_constraints(
     references: list[dict[str, Any]] | None,
     *,
     picture_count: int = 0,
+    deformed_state: bool = False,
+    has_frame0_anchor: bool = False,
 ) -> str:
     """Return only deterministic, user-visible native conditioning guidance."""
     refs = public_references(references)
@@ -79,9 +81,20 @@ def reference_prompt_constraints(
     lines = ['Native reference binding (do not treat this as a file-path instruction):']
     if picture_count:
         pictures = ', '.join(f'<Picture {number}>' for number in range(1, picture_count + 1))
+        if deformed_state:
+            lines.append(
+                f'{pictures} define ONLY the color palette, surface texture, and material identity of the requested product. '
+                'Do not restore its intact factory shape; follow <Video 1> for its current deformed geometry and do not replace it with a product from the reference video.'
+            )
+        else:
+            lines.append(
+                f'{pictures} define the visual identity and physical structure of the requested subject. '
+                'Do not replace that subject with a person or product appearing in a reference video.'
+            )
+    if has_frame0_anchor:
         lines.append(
-            f'{pictures} define the visual identity and physical structure of the requested subject. '
-            'Do not replace that subject with a person or product appearing in a reference video.'
+            'Frame 0 is directly anchored to the previous shot\'s final frame via native keyframe guidance; '
+            'continue the motion seamlessly from that exact deformed state and framing without resetting geometry or lighting.'
         )
     for number, ref in enumerate(refs, start=1):
         role = ref.get('reference_role', 'combined')

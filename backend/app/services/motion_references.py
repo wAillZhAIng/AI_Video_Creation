@@ -110,6 +110,7 @@ def resolve_motion_references(session, settings, shot, values=None, *, max_slice
             if not all_durs:
                 all_durs = [float(shot.duration_seconds or 3.0)]
             explicit_ranges = []
+            explicit_states = []
             for project_shot in project_shots:
                 d_row = session.scalar(select(m.ShotDetail).where(m.ShotDetail.shot_id == project_shot.id))
                 prod_json = ((d_row.source_json or {}).get("production") or {}) if d_row else {}
@@ -122,6 +123,16 @@ def resolve_motion_references(session, settings, shot, values=None, *, max_slice
                         explicit_ranges.append(None)
                 else:
                     explicit_ranges.append(None)
+                ps = prod_json.get("product_state")
+                explicit_states.append(ps if isinstance(ps, dict) else None)
+            from app.services.product_continuity import infer_sequence_product_states
+
+            seq_states = infer_sequence_product_states(
+                project_shots,
+                time_ranges=explicit_ranges,
+                explicit_metas=explicit_states,
+            )
+            continuity_groups = [st.get("continuity_group") for st in seq_states]
             slice_kwargs = dict(
                 ffmpeg_path=settings.ffmpeg_path,
                 source_path=source,
@@ -135,6 +146,8 @@ def resolve_motion_references(session, settings, shot, values=None, *, max_slice
             )
             if any(x is not None for x in explicit_ranges):
                 slice_kwargs["explicit_ranges"] = explicit_ranges
+            if any(g is not None for g in continuity_groups):
+                slice_kwargs["continuity_groups"] = continuity_groups
             if max_slice_seconds is not None:
                 slice_kwargs["max_slice_seconds"] = float(max_slice_seconds)
             eff_start, eff_end, auto_slice_meta = auto_slice_range_for_shot(**slice_kwargs)
