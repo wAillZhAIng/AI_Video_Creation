@@ -1,8 +1,17 @@
-"""Defensive FFmpeg scene-cut auto-slicer and anti-bleed guardrail for reference videos.
+"""Defensive FFmpeg scene-cut auto-slicer with strict H3 anti-collision invariants.
 
-Prevents multi-shot reference videos (e.g., 16s commercials attached as project
-defaults) from bleeding unrelated scenes into individual 2-5s shots, while
-guaranteeing zero hangs, zero 422 range errors, and silent fallback on any error.
+Guarantees for multi-shot native H3 reference videos:
+1. Per-slice duration cap (<= MAX_SLICE_SECONDS, default 6.5s) so ComfyUI's
+   56-frame VAE / 16-frame Qwen sampling never degrades into extreme fast-forward.
+2. Monotonic, non-overlapping shot allocation: colliding shots inside the same
+   detected scene segment are subdivided sequentially by duration weight instead
+   of receiving duplicate [start, end] ranges.
+3. Priority anchoring: explicit shot timecodes (from rea-video breakdown or
+   script headers) snap to nearby scene cuts; when scene detection yields only
+   one take or fails, falls back to strict monotonic non-overlapping math slices
+   rather than returning the entire >15s video.
+4. Invalid/corrupt source duration flags `strip_reference=True` instead of
+   feeding broken video frames into H3.
 """
 from __future__ import annotations
 
@@ -20,15 +29,20 @@ _PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 
 MIN_SHOT_SECONDS = 0.8
 GUARD_MARGIN_SECONDS = 0.15
-MIN_RESULT_SECONDS = 0.5
+SHORT_CLIP_ANTI_BLEED_SECONDS = 0.08
+MIN_RESULT_SECONDS = 0.35
 SCENE_THRESHOLD = 0.25
 MAX_SLICE_SECONDS = 6.5
 EXPLICIT_CUT_SNAP_SECONDS = 0.6
 DETECT_TIMEOUT_SECONDS = 30
 
 
-def _merge_short_segments(cuts: list[float], duration: float) -> list[tuple[float, float]]:
-    """Build clean [start, end] intervals and merge sub-0.8s flash fragments."""
+def _merge_short_segments(
+    cuts: list[float],
+    duration: float,
+    min_shot_seconds: float = MIN_SHOT_SECONDS,
+) -> list[tuple[float, float]]:
+    """Build clean [start, end] intervals and merge sub-threshold flash fragments."""
     points = [0.0] + sorted(t for t in cuts if 0.05 < t < duration - 0.05) + [duration]
     raw = [(points[i], points[i + 1]) for i in range(len(points) - 1) if points[i + 1] > points[i]]
     if not raw:
@@ -38,9 +52,9 @@ def _merge_short_segments(cuts: list[float], duration: float) -> list[tuple[floa
         if not merged:
             merged.append([start, end])
             continue
-        if (end - start) < MIN_SHOT_SECONDS:
+        if (end - start) < min_shot_seconds:
             merged[-1][1] = end
-        elif (merged[-1][1] - merged[-1][0]) < MIN_SHOT_SECONDS:
+        elif (merged[-1][1] - merged[-1][0]) < min_shot_seconds:
             merged[-1][1] = end
         else:
             merged.append([start, end])
@@ -54,23 +68,34 @@ def detect_video_shots(
     sha256: str,
     *,
     scene_threshold: float = SCENE_THRESHOLD,
+    min_shot_seconds: float = MIN_SHOT_SECONDS,
     timeout_seconds: int = DETECT_TIMEOUT_SECONDS,
 ) -> list[tuple[float, float]]:
     """Detect clean single-shot intervals with fast downscaled FFmpeg probe + cache.
 
-    Never raises: any FFmpeg error, timeout, or corrupt file silently falls back
-    to [(0.0, source_duration)].
+    Never raises: any FFmpeg error, timeout, or corrupt file falls back cleanly
+    to [(0.0, source_duration)] (handled by monotonic non-overlapping partitioning).
     """
     if not math.isfinite(source_duration) or source_duration <= 0:
         return []
-    threshold = max(0.05, min(0.95, float(scene_threshold)))
-    threshold_suffix = "" if abs(threshold - SCENE_THRESHOLD) < 1e-6 else f":t{round(threshold, 3)}"
-    cache_key = f"{sha256}:{round(source_duration, 3)}{threshold_suffix}"
+    is_default = (
+        abs(scene_threshold - SCENE_THRESHOLD) < 1e-9
+        and abs(min_shot_seconds - MIN_SHOT_SECONDS) < 1e-9
+    )
+    cache_key = (
+        f"{sha256}:{round(source_duration, 3)}"
+        if is_default
+        else f"{sha256}:{round(source_duration, 3)}:t{round(scene_threshold, 3)}:m{round(min_shot_seconds, 2)}"
+    )
     if cache_key in _MEMORY_CACHE:
         return list(_MEMORY_CACHE[cache_key])
 
-    file_suffix = "" if not threshold_suffix else f"-t{round(threshold, 3)}"
-    cache_file = _CACHE_DIR / f"{sha256}-{round(source_duration, 3)}{file_suffix}.json"
+    cache_stem = (
+        f"{sha256}-{round(source_duration, 3)}"
+        if is_default
+        else f"{sha256}-{round(source_duration, 3)}-t{round(scene_threshold, 3)}-m{round(min_shot_seconds, 2)}"
+    )
+    cache_file = _CACHE_DIR / f"{cache_stem}.json"
     try:
         if cache_file.is_file():
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -101,7 +126,7 @@ def detect_video_shots(
             "-sn",
             "-dn",
             "-vf",
-            f"scale=320:-1,select='gt(scene,{threshold})',showinfo",
+            f"scale=320:-1,select='gt(scene,{scene_threshold})',showinfo",
             "-f",
             "null",
             "-",
@@ -110,13 +135,13 @@ def detect_video_shots(
             cmd,
             capture_output=True,
             text=True,
-            timeout=max(10, int(timeout_seconds)),
+            timeout=timeout_seconds,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             return fallback
         cuts = [float(m.group(1)) for m in _PTS_RE.finditer(proc.stderr or "")]
-        segments = _merge_short_segments(cuts, source_duration)
+        segments = _merge_short_segments(cuts, source_duration, min_shot_seconds=min_shot_seconds)
         if not segments:
             segments = fallback
         _MEMORY_CACHE[cache_key] = segments
@@ -131,100 +156,73 @@ def detect_video_shots(
 
 
 def plan_long_video_shots(
-    segments: list[tuple[float, float]],
+    raw_segments: Sequence[tuple[float, float]],
     source_duration: float,
     *,
-    min_shot_seconds: float = 2.5,
-    max_shot_seconds: float = 8.0,
-    target_shot_seconds: float = 5.0,
-    guard_margin_seconds: float = 0.12,
+    min_shot_seconds: float = 2.0,
+    max_shot_seconds: float = 6.5,
+    target_shot_seconds: float = 4.5,
+    guard_margin_seconds: float = GUARD_MARGIN_SECONDS,
 ) -> list[dict[str, Any]]:
-    """Convert raw scene segments from a long video into H3-safe, physically stable shots.
-
-    Guarantees:
-    - Merges sub-``min_shot_seconds`` flash fragments into neighboring shots.
-    - Subdivides long continuous takes exceeding ``max_shot_seconds`` (capped at 15s)
-      into balanced sub-shots around ``target_shot_seconds`` to prevent physical drift.
-    - Applies an interior boundary guard margin at scene cuts so adjacent transition
-      frames never bleed into a shot's reference clip.
-    """
+    """Convert raw scene segments from a long video into H3-safe, physically stable shots."""
     if not math.isfinite(source_duration) or source_duration <= 0:
         return []
-    duration = round(float(source_duration), 3)
-    safe_max = max(2.0, min(15.0, float(max_shot_seconds)))
-    safe_min = max(1.0, min(safe_max, float(min_shot_seconds)))
-    safe_target = max(safe_min, min(safe_max, float(target_shot_seconds)))
-    safe_guard = max(0.0, min(0.5, float(guard_margin_seconds)))
+    safe_max = max(2.0, min(float(max_shot_seconds), 15.0))
+    safe_min = max(0.8, min(float(min_shot_seconds), safe_max))
+    safe_target = max(safe_min, min(float(target_shot_seconds), safe_max))
 
-    cleaned = sorted(
-        (max(0.0, round(float(s), 3)), min(duration, round(float(e), 3)))
-        for s, e in (segments or [(0.0, duration)])
-        if math.isfinite(s) and math.isfinite(e) and min(duration, float(e)) > max(0.0, float(s)) + 0.05
-    )
+    cleaned: list[tuple[float, float]] = []
+    for s, e in raw_segments:
+        a = max(0.0, min(float(s), source_duration))
+        b = max(a, min(float(e), source_duration))
+        if b - a >= 0.05:
+            cleaned.append((a, b))
     if not cleaned:
-        cleaned = [(0.0, duration)]
+        cleaned = [(0.0, source_duration)]
 
-    # 1. Merge fragments shorter than safe_min with adjacent segments.
+    # Merge overly short fragments into neighbors
     merged: list[list[float]] = []
-    for start, end in cleaned:
+    for a, b in cleaned:
         if not merged:
-            merged.append([start, end])
+            merged.append([a, b])
             continue
-        seg_len = end - start
-        prev_len = merged[-1][1] - merged[-1][0]
-        if seg_len < safe_min or prev_len < safe_min:
-            merged[-1][1] = end
+        if (b - a) < safe_min or (merged[-1][1] - merged[-1][0]) < safe_min:
+            merged[-1][1] = b
         else:
-            merged.append([start, end])
-    if len(merged) >= 2 and (merged[-1][1] - merged[-1][0]) < safe_min:
-        merged[-2][1] = merged[-1][1]
-        merged.pop()
+            merged.append([a, b])
 
-    # 2. Subdivide segments exceeding safe_max into balanced windows.
-    planned_raw: list[tuple[float, float, str]] = []
-    single_source = len(merged) == 1
-    for start, end in merged:
-        seg_len = end - start
-        if seg_len <= safe_max + 1e-6:
-            strategy = "single_segment" if single_source else "scene_cut"
-            planned_raw.append((round(start, 3), round(end, 3), strategy))
-            continue
-        pieces = max(2, int(math.ceil(seg_len / safe_target)))
-        while (seg_len / pieces) > safe_max + 1e-6:
-            pieces += 1
-        step = seg_len / pieces
-        for idx in range(pieces):
-            sub_start = start + idx * step
-            sub_end = end if idx == pieces - 1 else start + (idx + 1) * step
-            planned_raw.append((round(sub_start, 3), round(sub_end, 3), "subdivided_long_take"))
-
-    # 3. Apply interior guard margin at cut boundaries without collapsing below safe floor.
-    results: list[dict[str, Any]] = []
-    total_count = len(planned_raw)
-    min_floor = min(duration, max(0.5, min(2.0, safe_min)))
-    for idx, (raw_start, raw_end, strategy) in enumerate(planned_raw, start=1):
-        trim_start, trim_end = raw_start, raw_end
-        if total_count > 1 and safe_guard > 0:
-            left_pad = safe_guard if idx > 1 else 0.0
-            right_pad = safe_guard if idx < total_count else 0.0
-            if (trim_end - trim_start) - (left_pad + right_pad) >= min_floor:
-                trim_start = round(trim_start + left_pad, 3)
-                trim_end = round(trim_end - right_pad, 3)
-        trim_start = max(0.0, min(trim_start, max(0.0, duration - 0.05)))
-        trim_end = min(duration, max(trim_start + 0.05, trim_end))
-        clip_duration = round(trim_end - trim_start, 2)
-        shot_duration = round(max(1.0, min(15.0, clip_duration)), 1)
-        results.append({
-            "index": idx,
-            "raw_start_seconds": raw_start,
-            "raw_end_seconds": raw_end,
-            "trim_start_seconds": round(trim_start, 3),
-            "trim_end_seconds": round(trim_end, 3),
-            "clip_duration_seconds": clip_duration,
-            "duration_seconds": shot_duration,
-            "source_cut_strategy": strategy,
-        })
-    return results
+    planned: list[dict[str, Any]] = []
+    for seg_idx, (seg_start, seg_end) in enumerate(merged):
+        seg_dur = seg_end - seg_start
+        if seg_dur <= safe_max + 1e-6:
+            sub_ranges = [(seg_start, seg_end, False)]
+        else:
+            count = max(2, math.ceil(seg_dur / safe_target))
+            step = seg_dur / count
+            while step > safe_max + 1e-6:
+                count += 1
+                step = seg_dur / count
+            sub_ranges = [
+                (seg_start + i * step, seg_start + (i + 1) * step, True)
+                for i in range(count)
+            ]
+        for sub_idx, (a, b, was_subdivided) in enumerate(sub_ranges):
+            t_start, t_end = _safe_clamp(
+                a, b, seg_start, seg_end, source_duration,
+                apply_guard=(guard_margin_seconds > 0 and (b - a) >= 1.2 and not was_subdivided),
+            )
+            planned.append({
+                "index": len(planned) + 1,
+                "source_segment_index": seg_idx,
+                "sub_index": sub_idx,
+                "subdivided": was_subdivided,
+                "raw_start_seconds": round(a, 3),
+                "raw_end_seconds": round(b, 3),
+                "trim_start_seconds": t_start,
+                "trim_end_seconds": t_end,
+                "duration_seconds": round(max(MIN_RESULT_SECONDS, t_end - t_start), 2),
+            })
+    return planned
 
 
 def _safe_clamp(
@@ -237,16 +235,24 @@ def _safe_clamp(
     *,
     guard_start: bool | None = None,
     guard_end: bool | None = None,
+    margin_seconds: float | None = None,
 ) -> tuple[float, float]:
     """Apply guard margin and strictly clamp within valid non-empty bounds."""
     orig_start, orig_end = start, end
     g_start = apply_guard if guard_start is None else guard_start
     g_end = apply_guard if guard_end is None else guard_end
-    if (end - start) >= 1.2:
+    span = end - start
+    if margin_seconds is not None:
+        m = max(0.0, float(margin_seconds))
+        min_span_for_guard = max(0.4, m * 2.0 + 0.15)
+    else:
+        m = GUARD_MARGIN_SECONDS
+        min_span_for_guard = 1.2
+    if span >= min_span_for_guard:
         if g_start:
-            start += GUARD_MARGIN_SECONDS
+            start += m
         if g_end:
-            end -= GUARD_MARGIN_SECONDS
+            end -= m
 
     max_end = min(bound_end, max(0.0, source_duration - 0.01))
     if max_end <= bound_start + 0.05:
@@ -465,11 +471,26 @@ def plan_monotonic_shot_slices(
                 if s_b <= s_a + 0.2:
                     s_a, s_b = raw_a, raw_b
             s_a, s_b = _clamp_slice_duration(s_a, s_b, max(1.0, durs[idx]), max_slice_seconds)
-            can_guard = (s_b - s_a) >= 1.4
+            span_s = s_b - s_a
+            if span_s >= 1.4:
+                guard_m = GUARD_MARGIN_SECONDS
+                can_guard = True
+            elif span_s >= 0.45:
+                # 2-frame anti-bleed margin on short explicit clips prevents rounded cut times
+                # (e.g. 0.80s vs actual cut at 0.833s) from leaking previous-shot frames into frame 0.
+                guard_m = SHORT_CLIP_ANTI_BLEED_SECONDS
+                can_guard = True
+            else:
+                guard_m = 0.0
+                can_guard = False
+            # Never trim start=0.0 or end=source_duration on short clips unless it's an interior cut
+            at_video_start = s_a <= trim_start + 0.02
+            at_video_end = s_b >= max_valid_end - 0.02
             new_start, new_end = _safe_clamp(
                 s_a, s_b, trim_start, trim_end, source_duration,
-                guard_start=can_guard and not prev_same,
-                guard_end=can_guard and not next_same,
+                guard_start=can_guard and not prev_same and not (span_s < 1.4 and at_video_start),
+                guard_end=can_guard and not next_same and not (span_s < 1.4 and at_video_end),
+                margin_seconds=guard_m,
             )
             results[idx] = (new_start, new_end, {
                 "strategy": "explicit_source_timecode" if is_explicit_src else "explicit_timecode_aligned",

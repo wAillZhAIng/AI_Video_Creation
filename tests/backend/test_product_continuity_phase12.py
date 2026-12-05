@@ -252,7 +252,8 @@ def test_dual_timeline_parser_separates_source_and_output_ranges():
 
 
 def test_slicer_strict_bounds_rejects_out_of_bounds_without_clamping_to_tail_and_preserves_short_explicit_clips():
-    # 1. Explicit source ranges (including 0.6s short shots) stay exact without warping or tail-clamping
+    # 1. Explicit source ranges: 0.6s clips get 0.08s 2-frame anti-bleed inset (preventing 0.80s<0.833s leak!)
+    #    while continuity-group interior edges (8.8s) remain exact zero-gap.
     plan_ok = plan_monotonic_shot_slices(
         in_range=[(0.0, 0.8), (0.8, 1.4), (1.4, 2.3), (2.3, 2.9), (5.5, 12.1), (13.0, 15.9)],
         trim_start=0.0,
@@ -263,8 +264,8 @@ def test_slicer_strict_bounds_rejects_out_of_bounds_without_clamping_to_tail_and
         explicit_source_flags=[True, True, True, True],
         continuity_groups=[None, None, "auto_cont_1", "auto_cont_1"],
     )
-    assert (plan_ok[0][0], plan_ok[0][1]) == (0.8, 1.4)
-    assert (plan_ok[1][0], plan_ok[1][1]) == (2.3, 2.9)
+    assert (plan_ok[0][0], plan_ok[0][1]) == (0.88, 1.32)
+    assert (plan_ok[1][0], plan_ok[1][1]) == (2.38, 2.82)
     assert (plan_ok[2][0], plan_ok[2][1]) == (5.65, 8.8)
     assert (plan_ok[3][0], plan_ok[3][1]) == (8.8, 11.95)
 
