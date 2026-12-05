@@ -222,3 +222,84 @@ def test_inject_carryover_frame_guide_wires_minimax_h3_add_guide_and_passes_samp
     assert prompt["126"]["inputs"]["conditioning"] == ["factory_carryover_guide_0", 0]
     # Must remain 100% compliant with sampling_contract v1!
     assert validate_sampling_contract(prompt, metadata) == 20
+
+
+def test_dual_timeline_parser_separates_source_and_output_ranges():
+    script = """项目标题：圣诞树捏捏乐2
+镜头1（0-2秒）
+对应原片参考：原片镜头1（00:00.0-00:00.8）
+画面主体：双手合握完整圣诞树。
+
+镜头2（2-4秒）
+对应原片参考：原片镜头2（00:00.8-00:01.4）
+画面主体：红色合盖礼盒滑入桌面。
+
+镜头3（14-17秒）
+对应原片参考：原片镜头8前半段（00:05.5-00:08.8）
+画面主体：双手用力挤压圣诞树软泥使其变形。
+
+镜头4（17-20秒）
+对应原片参考：原片镜头8后半段（00:08.8-00:12.1）
+画面主体：双手继续揉捏将已变形的圣诞树彻底捏扁。
+"""
+    parsed = DeterministicScriptParser().parse(script)
+    assert parsed["output_time_ranges"] == [[0.0, 2.0], [2.0, 4.0], [14.0, 17.0], [17.0, 20.0]]
+    assert parsed["source_time_ranges"] == [[0.0, 0.8], [0.8, 1.4], [5.5, 8.8], [8.8, 12.1]]
+    assert parsed["shot_time_ranges"] == [[0.0, 0.8], [0.8, 1.4], [5.5, 8.8], [8.8, 12.1]]
+    assert parsed["shot_time_range_sources"] == ["explicit_source"] * 4
+    # Raw `对应原片参考` must not pollute visual_prompt prose
+    assert "对应原片参考" not in parsed["shots"][2]["visual_prompt"]
+
+
+def test_slicer_strict_bounds_rejects_out_of_bounds_without_clamping_to_tail_and_preserves_short_explicit_clips():
+    # 1. Explicit source ranges (including 0.6s short shots) stay exact without warping or tail-clamping
+    plan_ok = plan_monotonic_shot_slices(
+        in_range=[(0.0, 0.8), (0.8, 1.4), (1.4, 2.3), (2.3, 2.9), (5.5, 12.1), (13.0, 15.9)],
+        trim_start=0.0,
+        trim_end=15.906,
+        source_duration=15.906,
+        all_shot_durations=[2.0, 2.0, 3.0, 3.0],
+        explicit_ranges=[(0.8, 1.4), (2.3, 2.9), (5.5, 8.8), (8.8, 12.1)],
+        explicit_source_flags=[True, True, True, True],
+        continuity_groups=[None, None, "auto_cont_1", "auto_cont_1"],
+    )
+    assert (plan_ok[0][0], plan_ok[0][1]) == (0.8, 1.4)
+    assert (plan_ok[1][0], plan_ok[1][1]) == (2.3, 2.9)
+    assert (plan_ok[2][0], plan_ok[2][1]) == (5.65, 8.8)
+    assert (plan_ok[3][0], plan_ok[3][1]) == (8.8, 11.95)
+
+    # 2. Output header timeline (25s) > source_duration (15.91s) WITHOUT explicit source mapping -> INVALID, never clamp to last 0.5s!
+    plan_bad = plan_monotonic_shot_slices(
+        in_range=[(0.0, 5.5), (5.5, 12.1), (12.1, 15.9)],
+        trim_start=0.0,
+        trim_end=15.906,
+        source_duration=15.906,
+        all_shot_durations=[2.0, 3.0, 3.0],
+        explicit_ranges=[(2.0, 4.0), (14.0, 17.0), (17.0, 20.0)],
+        explicit_source_flags=[False, False, False],
+    )
+    for start_s, end_s, meta in plan_bad:
+        assert meta.get("reference_mapping_invalid") is True
+        assert meta.get("strip_reference") is True
+        assert (start_s, end_s) == (0.0, 0.0)
+
+
+def test_poisoned_carryover_blocked_when_predecessor_mapping_invalid():
+    from app.services.studio_pipeline import _resolve_carryover_source_video_id
+
+    run = SimpleNamespace(
+        snapshot_json={"shot_ids": ["s1", "s2"]},
+        nodes_json=[
+            {"id": "video:s1", "kind": "video", "target_id": "s1", "status": "succeeded", "video_id": "vid_bad", "reference_mapping_invalid": True},
+            {"id": "video:s2", "kind": "video", "target_id": "s2", "status": "pending", "carryover_from_shot_id": "s1"},
+        ],
+    )
+    shot2 = SimpleNamespace(id="s2")
+    entry2 = run.nodes_json[1]
+
+    class _DummySession:
+        def get(self, *_args, **_kwargs):
+            return None
+
+    assert _resolve_carryover_source_video_id(_DummySession(), run, shot2, entry=entry2) is None
+

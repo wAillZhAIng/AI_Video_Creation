@@ -116,6 +116,8 @@ def strip_music_from_audio_direction(text: str) -> str:
 _DIALOGUE_KEYS = ("台词", "对话")
 _STATE_KEYS = ("产品状态", "物品状态", "形变状态")
 _CONTINUITY_KEYS = ("连续组", "连续动作组", "接续组")
+_SOURCE_REF_KEYS = ("对应原片参考", "原片参考", "原片时间", "原片时间段", "参考原片", "参考片段", "source_time_range")
+_SOURCE_RANGE_EXTRACT_RE = re.compile(_TIME_RANGE_INNER)
 _CAMERA_KEYS = ("摄影与构图", "运镜", "运镜/衔接", "运镜与衔接", "运镜与光线", "景别与运镜")
 _LIGHTING_KEYS = ("照明与氛围", "光线", "光线与产品细节", "光线/产品细节", "光线与音效", "运镜与光线")
 _VISUAL_PRIORITY_KEYS = ("画面提示词", "画面", "提示词")
@@ -461,7 +463,10 @@ class DeterministicScriptParser(ScriptParser):
 
         clean_global_context = strip_global_schedule_noise(global_context)
         shot_dicts = []
+        output_time_ranges = []
+        source_time_ranges = []
         shot_time_ranges = []
+        shot_time_range_sources = []
         explicit_metas = []
         for i, (header, block_lines) in enumerate(blocks):
             shot = self._parse_block(
@@ -473,23 +478,42 @@ class DeterministicScriptParser(ScriptParser):
                 aspect_ratio=aspect_ratio,
             )
             shot_dicts.append(asdict(shot))
-            tr = (
+            out_tr = (
                 [header.source_start_seconds, header.source_end_seconds]
                 if header.source_start_seconds is not None and header.source_end_seconds is not None
                 else None
             )
-            shot_time_ranges.append(tr)
+            src_tr = self._extract_block_source_time_range(block_lines)
+            output_time_ranges.append(out_tr)
+            source_time_ranges.append(src_tr)
+            if src_tr is not None:
+                shot_time_ranges.append(src_tr)
+                shot_time_range_sources.append("explicit_source")
+            elif out_tr is not None:
+                shot_time_ranges.append(out_tr)
+                shot_time_range_sources.append("output_header")
+            else:
+                shot_time_ranges.append(None)
+                shot_time_range_sources.append("none")
             explicit_metas.append(self._extract_block_continuity_meta(block_lines))
 
         warnings = [] if has_explicit_headers else ["未发现明确分镜标记，已按段落规则拆分"]
         if max_shot_seconds is not None and max_shot_seconds > 0:
-            shot_dicts, shot_time_ranges, split_count, explicit_metas = enforce_max_shot_duration(
+            shot_dicts, shot_time_ranges, split_count, explicit_metas, split_extra = enforce_max_shot_duration(
                 shot_dicts,
                 shot_time_ranges,
                 max_seconds=float(max_shot_seconds),
                 target_seconds=float(target_subshot_seconds),
                 explicit_metas=explicit_metas,
+                extra_timelines={
+                    "source_time_ranges": source_time_ranges,
+                    "output_time_ranges": output_time_ranges,
+                    "shot_time_range_sources": shot_time_range_sources,
+                },
             )
+            source_time_ranges = split_extra["source_time_ranges"]
+            output_time_ranges = split_extra["output_time_ranges"]
+            shot_time_range_sources = split_extra["shot_time_range_sources"]
             if split_count:
                 warnings.append(f"已自动将 {split_count} 个超长分镜拆分为 <= {max_shot_seconds:g}s 子镜")
 
@@ -507,6 +531,9 @@ class DeterministicScriptParser(ScriptParser):
             "metadata": metadata,
             "shots": shot_dicts,
             "shot_time_ranges": shot_time_ranges,
+            "source_time_ranges": source_time_ranges,
+            "output_time_ranges": output_time_ranges,
+            "shot_time_range_sources": shot_time_range_sources,
             "shot_continuity": shot_continuity,
             "warnings": warnings,
         }
@@ -578,6 +605,7 @@ class DeterministicScriptParser(ScriptParser):
                     or key in _DIALOGUE_KEYS
                     or key in _STATE_KEYS
                     or key in _CONTINUITY_KEYS
+                    or key in _SOURCE_REF_KEYS
                     or any(nk in key for nk in _NEGATIVE_KEYS)
                 ):
                     continue
@@ -632,6 +660,31 @@ class DeterministicScriptParser(ScriptParser):
         )
 
     @staticmethod
+    def _extract_block_source_time_range(lines: list[str]) -> list[float] | None:
+        """Extract authoritative original reference-video timecode from `对应原片参考` / `原片时间` fields."""
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or _SECTION_DIVIDER_LINE.match(line):
+                continue
+            for segment in _split_inline_subfields(line):
+                unbulleted = _BULLET_PREFIX_RE.sub("", segment.strip())
+                match = FIELD_LINE.match(unbulleted) if unbulleted else None
+                if not match:
+                    continue
+                key = match.group(1).strip()
+                val = match.group(2).strip()
+                if not val:
+                    continue
+                if key in _SOURCE_REF_KEYS or ("原片" in key and any(w in key for w in ("参考", "时间", "对应", "片段"))):
+                    rm = _SOURCE_RANGE_EXTRACT_RE.search(val)
+                    if rm:
+                        a_v = _parse_time_token(rm.group(1))
+                        b_v = _parse_time_token(rm.group(2))
+                        if a_v is not None and b_v is not None and b_v > a_v and a_v >= 0.0:
+                            return [a_v, b_v]
+        return None
+
+    @staticmethod
     def _extract_block_continuity_meta(lines: list[str]) -> dict[str, str]:
         explicit_state = ""
         explicit_group = ""
@@ -666,6 +719,7 @@ def enforce_max_shot_duration(
     max_seconds: float = 8.0,
     target_seconds: float = 5.0,
     explicit_metas: list[dict | None] | None = None,
+    extra_timelines: dict[str, list] | None = None,
 ):
     """Deterministically subdivide any shot exceeding `max_seconds` into H3-safe sub-shots."""
     safe_max = max(2.0, float(max_seconds))
@@ -678,10 +732,22 @@ def enforce_max_shot_duration(
         while len(metas) < len(shots):
             metas.append({})
 
+    extra_in = {k: list(v) for k, v in (extra_timelines or {}).items()}
+    for k, vals in extra_in.items():
+        while len(vals) < len(shots):
+            vals.append(None)
+    extra_out: dict[str, list] = {k: [] for k in extra_in}
+
     out_shots: list[dict] = []
     out_ranges: list[list[float] | None] = []
     out_metas: list[dict] = []
     split_count = 0
+
+    def _split_range(r, part_i: int, parts: int):
+        if isinstance(r, (list, tuple)) and len(r) == 2 and r[1] > r[0]:
+            span = (r[1] - r[0]) / parts
+            return [round(r[0] + part_i * span, 3), round(r[0] + (part_i + 1) * span, 3)]
+        return None
 
     for idx, shot in enumerate(shots):
         dur = float(shot.get("duration_seconds") or 5.0)
@@ -694,6 +760,8 @@ def enforce_max_shot_duration(
             out_ranges.append(tr)
             if metas is not None:
                 out_metas.append(meta)
+            for k in extra_in:
+                extra_out[k].append(extra_in[k][idx])
             continue
 
         split_count += 1
@@ -711,16 +779,20 @@ def enforce_max_shot_duration(
             cloned["scene_title"] = f"{base_title} ({part_i + 1}/{parts})"[:180]
             cloned["duration_seconds"] = round(dur - sub_dur * (parts - 1), 2) if part_i == parts - 1 else sub_dur
             out_shots.append(cloned)
-            if tr and len(tr) == 2 and tr[1] > tr[0]:
-                span = (tr[1] - tr[0]) / parts
-                out_ranges.append([round(tr[0] + part_i * span, 3), round(tr[0] + (part_i + 1) * span, 3)])
-            else:
-                out_ranges.append(None)
+            out_ranges.append(_split_range(tr, part_i, parts))
             if metas is not None:
                 part_meta = dict(meta)
                 part_meta["explicit_group"] = split_group
                 out_metas.append(part_meta)
+            for k in extra_in:
+                val = extra_in[k][idx]
+                if k.endswith("_ranges"):
+                    extra_out[k].append(_split_range(val, part_i, parts))
+                else:
+                    extra_out[k].append(val)
 
+    if extra_timelines is not None and metas is not None:
+        return out_shots, out_ranges, split_count, out_metas, extra_out
     if metas is not None:
         return out_shots, out_ranges, split_count, out_metas
     return out_shots, out_ranges, split_count

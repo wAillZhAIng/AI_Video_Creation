@@ -292,6 +292,7 @@ def plan_monotonic_shot_slices(
     max_slice_seconds: float = MAX_SLICE_SECONDS,
     explicit_ranges: Sequence[tuple[float, float] | None] | None = None,
     continuity_groups: Sequence[str | None] | None = None,
+    explicit_source_flags: Sequence[bool] | None = None,
 ) -> list[tuple[float, float, dict[str, Any]]]:
     """Compute a complete, monotonic, non-overlapping slice plan for every shot.
 
@@ -299,9 +300,10 @@ def plan_monotonic_shot_slices(
     1. Every slice stays within [trim_start, trim_end] and <= max_slice_seconds.
     2. Multiple shots mapped to the same scene segment are partitioned sequentially
        without overlap (zero duplicate slices between adjacent shots).
-    3. Explicit ranges (from rea-video or script headers) take priority and snap
-       within ±0.6s to nearby scene cuts (exterior boundaries only; shared
-       continuity-group interior boundaries stay zero-gap).
+    3. Explicit source ranges (`对应原片参考` / `rea-video`) are strictly validated
+       against `[0, source_duration]`; out-of-bounds mappings are flagged
+       `reference_mapping_invalid=True` + `strip_reference=True` instead of
+       silently clamping to the last 0.5s or guessing via proportional fallback.
     """
     n = len(all_shot_durations)
     if n == 0:
@@ -312,6 +314,23 @@ def plan_monotonic_shot_slices(
         else None
         for i in range(n)
     ]
+    src_flags: list[bool] = [
+        bool(explicit_source_flags[i]) if explicit_source_flags and i < len(explicit_source_flags) else False
+        for i in range(n)
+    ]
+    # Detect whether header-only output timelines exceed the source video duration
+    header_ends: list[float] = []
+    if explicit_ranges:
+        for i in range(min(n, len(explicit_ranges))):
+            exp_i = explicit_ranges[i]
+            if exp_i is not None and not src_flags[i]:
+                try:
+                    ev = float(exp_i[1])
+                    if math.isfinite(ev):
+                        header_ends.append(ev)
+                except (TypeError, ValueError, IndexError):
+                    pass
+    header_timeline_exceeds_source = bool(header_ends and max(header_ends) > (source_duration + 0.5))
     selected_dur = trim_end - trim_start
     durs = [max(0.5, float(d or 2.0)) for d in all_shot_durations]
     total_script = sum(durs)
@@ -398,38 +417,69 @@ def plan_monotonic_shot_slices(
                         "sliced_range": [new_start, new_end],
                     })
 
-    # 2. Apply explicit timecode ranges (highest priority) or monotonic proportional partition
+    # 2. Apply explicit timecode ranges (strictly validated; never clamp out-of-bounds to last 0.5s!)
     for idx in range(n):
         exp = explicit_ranges[idx] if explicit_ranges and idx < len(explicit_ranges) else None
         if exp is not None:
             e_start, e_end = float(exp[0]), float(exp[1])
-            if math.isfinite(e_start) and math.isfinite(e_end) and e_end > e_start:
-                cur_group = groups[idx]
-                prev_same = bool(cur_group and idx > 0 and groups[idx - 1] == cur_group)
-                next_same = bool(cur_group and idx + 1 < n and groups[idx + 1] == cur_group)
-                raw_a = max(trim_start, min(e_start, trim_end))
-                raw_b = max(raw_a + MIN_RESULT_SECONDS, min(e_end, trim_end))
-                # Snap exterior boundaries to nearby scene cuts; keep shared continuity-group edges exact
-                s_a = raw_a if prev_same else _snap_to_cuts(raw_a, cut_points)
-                s_b = raw_b if next_same else _snap_to_cuts(max(s_a + MIN_RESULT_SECONDS, min(e_end, trim_end)), cut_points)
-                if s_b <= s_a + 0.2:
-                    s_a, s_b = max(trim_start, e_start), min(trim_end, e_end)
-                s_a, s_b = _clamp_slice_duration(s_a, s_b, max(1.0, durs[idx]), max_slice_seconds)
-                can_guard = (s_b - s_a) >= 1.4
-                new_start, new_end = _safe_clamp(
-                    s_a, s_b, trim_start, trim_end, source_duration,
-                    guard_start=can_guard and not prev_same,
-                    guard_end=can_guard and not next_same,
+            is_explicit_src = src_flags[idx]
+            bounds_invalid = (
+                not math.isfinite(e_start)
+                or not math.isfinite(e_end)
+                or e_start < 0.0
+                or e_end <= e_start
+                or e_start >= source_duration - 0.02
+                or e_end > source_duration + 0.5
+            )
+            if bounds_invalid or (not is_explicit_src and header_timeline_exceeds_source):
+                reason = (
+                    "output_timeline_exceeds_source_without_explicit_mapping"
+                    if (not is_explicit_src and header_timeline_exceeds_source)
+                    else "explicit_source_out_of_bounds"
                 )
-                results[idx] = (new_start, new_end, {
-                    "strategy": "explicit_timecode_aligned",
-                    "sliced": True,
-                    "detected_shots_count": len(in_range),
-                    "continuity_group": cur_group,
-                    "original_range": [round(trim_start, 3), round(trim_end, 3)],
-                    "sliced_range": [new_start, new_end],
+                results[idx] = (0.0, 0.0, {
+                    "strategy": "reference_mapping_invalid",
+                    "sliced": False,
+                    "strip_reference": True,
+                    "reference_mapping_invalid": True,
+                    "reason": reason,
+                    "requested_range": [round(e_start, 3), round(e_end, 3)],
+                    "source_duration": round(source_duration, 3),
                 })
                 continue
+
+            cur_group = groups[idx]
+            prev_same = bool(cur_group and idx > 0 and groups[idx - 1] == cur_group)
+            next_same = bool(cur_group and idx + 1 < n and groups[idx + 1] == cur_group)
+            max_valid_end = min(trim_end, max(0.0, source_duration - 0.01))
+            raw_a = max(trim_start, min(e_start, max_valid_end))
+            raw_b = max(raw_a + 0.05, min(e_end, max_valid_end))
+            if is_explicit_src:
+                # Authoritative source timecodes (from rea-video / 对应原片参考) are used directly
+                # without cut-snapping so short 0.6s shots are never warped into adjacent scenes.
+                s_a, s_b = raw_a, raw_b
+            else:
+                # Snap exterior boundaries to nearby scene cuts; keep shared continuity-group edges exact
+                s_a = raw_a if prev_same else _snap_to_cuts(raw_a, cut_points)
+                s_b = raw_b if next_same else _snap_to_cuts(max(s_a + MIN_RESULT_SECONDS, min(e_end, max_valid_end)), cut_points)
+                if s_b <= s_a + 0.2:
+                    s_a, s_b = raw_a, raw_b
+            s_a, s_b = _clamp_slice_duration(s_a, s_b, max(1.0, durs[idx]), max_slice_seconds)
+            can_guard = (s_b - s_a) >= 1.4
+            new_start, new_end = _safe_clamp(
+                s_a, s_b, trim_start, trim_end, source_duration,
+                guard_start=can_guard and not prev_same,
+                guard_end=can_guard and not next_same,
+            )
+            results[idx] = (new_start, new_end, {
+                "strategy": "explicit_source_timecode" if is_explicit_src else "explicit_timecode_aligned",
+                "sliced": True,
+                "detected_shots_count": len(in_range),
+                "continuity_group": cur_group,
+                "original_range": [round(trim_start, 3), round(trim_end, 3)],
+                "sliced_range": [new_start, new_end],
+            })
+            continue
 
         if results[idx] is None:
             sr, er, mid_ratio = ratios[idx]
@@ -467,6 +517,7 @@ def auto_slice_range_for_shot(
     max_slice_seconds: float = MAX_SLICE_SECONDS,
     explicit_ranges: Sequence[tuple[float, float] | None] | None = None,
     continuity_groups: Sequence[str | None] | None = None,
+    explicit_source_flags: Sequence[bool] | None = None,
 ) -> tuple[float, float, dict[str, Any]]:
     """Auto-slice a multi-shot reference range to one clean, non-overlapping H3-safe segment.
 
@@ -514,6 +565,7 @@ def auto_slice_range_for_shot(
             max_slice_seconds=max_slice_seconds,
             explicit_ranges=explicit_ranges,
             continuity_groups=continuity_groups,
+            explicit_source_flags=explicit_source_flags,
         )
         idx = max(0, min(shot_index, len(plan) - 1))
         return plan[idx]
@@ -529,6 +581,7 @@ def auto_slice_range_for_shot(
                 max_slice_seconds=max_slice_seconds,
                 explicit_ranges=explicit_ranges,
                 continuity_groups=continuity_groups,
+                explicit_source_flags=explicit_source_flags,
             )
             idx = max(0, min(shot_index, len(plan) - 1))
             s, e, meta = plan[idx]

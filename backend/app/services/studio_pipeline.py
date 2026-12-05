@@ -255,6 +255,7 @@ def create_pipeline(session, settings, project_id, options, *, prior_quality=Non
                                                      references_fingerprint,
                                                      require_project_reference_access)
     reference_videos_by_shot, reference_video_fingerprints_by_shot = {}, {}
+    invalid_reference_mapping_shots: set[str] = set()
     for shot in shots:
         _, _, _, production, _ = production_context(session, shot)
         if shot.id in raw.get('shot_reference_video_overrides', {}):
@@ -276,6 +277,8 @@ def create_pipeline(session, settings, project_id, options, *, prior_quality=Non
         resolved = resolve_motion_references(session, settings, shot, source_values)
         require_project_reference_access(session, project_id, resolved)
         frozen = public_references(resolved)
+        if source_values and not frozen:
+            invalid_reference_mapping_shots.add(shot.id)
         reference_videos_by_shot[shot.id] = frozen
         reference_video_fingerprints_by_shot[shot.id] = references_fingerprint(frozen)
     from app.services.task_routing import SLOTS, freeze_route
@@ -352,6 +355,8 @@ def create_pipeline(session, settings, project_id, options, *, prior_quality=Non
             entry['continuity_group'] = cur_group
         if carryover_from_shot_id:
             entry['carryover_from_shot_id'] = carryover_from_shot_id
+        if shot.id in invalid_reference_mapping_shots:
+            entry['reference_mapping_invalid'] = True
         nodes.append(entry)
         _append_media_nodes(session, shot, nodes, routes_by_shot[shot.id], shot.id in quality_postprocess,raw['dialogue_audio_policy'])
         if shot.id in direct_native_shots:
@@ -961,6 +966,11 @@ async def _video(app, session, settings, run, entry, dispatch):
         return
     _accept_inputs(session, settings, run, shot)
     current_hash = generation_inputs_hash(session, shot)
+    expected_carryover_video_id = (
+        _resolve_carryover_source_video_id(session, run, shot, entry=entry)
+        if options.get('auto_carryover_frame')
+        else None
+    )
     if shot.id not in options.get('force_shot_ids', []):
         for video in session.scalars(select(m.VideoRevision).where(m.VideoRevision.shot_id == shot.id, m.VideoRevision.review_status != 'rejected').order_by(m.VideoRevision.revision.desc())):
             if video.metadata_json.get('quality_render_id') or video.metadata_json.get('processing_task_id'):continue
@@ -971,6 +981,7 @@ async def _video(app, session, settings, run, entry, dispatch):
             instruction=str(options.get('instructions',{}).get(shot.id,'') or '').strip()
             if previous.parameters_json.get('prompt_override') != options.get('prompt_overrides',{}).get(shot.id):continue
             if previous.parameters_json.get('reference_videos_fingerprint', references_fingerprint([])) != frozen_reference_fingerprint:continue
+            if expected_carryover_video_id and previous.parameters_json.get('carryover_source_video_id') != expected_carryover_video_id:continue
             if shot.id in options.get('quality_by_shot',{}):
                 width,height=generation_dimensions(run,shot);requested_params=generation_quality_parameters(run,shot)
                 if previous.parameters_json.get('width')!=width or previous.parameters_json.get('height')!=height or ('steps' in requested_params and previous.parameters_json.get('steps')!=requested_params['steps']):continue
@@ -1038,6 +1049,7 @@ async def _video(app, session, settings, run, entry, dispatch):
             GenerationRequest(service_id=snapshot['service_id'], model_id=snapshot['model_id'], seed=entry['seed'], prompt_override=options.get('prompt_overrides',{}).get(shot.id),
             parameters={**route_parameters,'width': width, 'height': height, 'requested_mode': 'real', **quality_overrides,
                         **({'carryover_frame_path': carryover_frame} if carryover_frame else {}),
+                        **({'carryover_source_video_id': expected_carryover_video_id} if (carryover_frame and expected_carryover_video_id) else {}),
                         'reference_videos': effective_references,
                         'reference_videos_fingerprint': frozen_reference_fingerprint,
                         'studio_run_id': run.id, 'studio_node_id': entry['id'],
@@ -1324,12 +1336,8 @@ def _resolve_carryover_source_shot_id(session, run, shot, entry=None) -> str | N
     return None
 
 
-def _extract_opportunistic_carryover_frame(session, settings, run, shot, entry=None) -> str | None:
-    """Extract Shot N-1's exact final frame for continuity-group frame-0 anchoring (MiniMaxH3AddGuide).
-
-    Only activates for shots sharing a `continuity_group` with Shot N-1 so
-    unrelated hard-cut scenes are never anchored to a previous scene's frame.
-    """
+def _resolve_carryover_source_video_id(session, run, shot, entry=None) -> str | None:
+    """Return Shot N-1's validated video_id ONLY if Shot N-1 is a clean, non-poisoned continuity source."""
     prev_shot_id = _resolve_carryover_source_shot_id(session, run, shot, entry=entry)
     if not prev_shot_id:
         return None
@@ -1339,7 +1347,29 @@ def _extract_opportunistic_carryover_frame(session, settings, run, shot, entry=N
     )
     if not prev_node or prev_node.get('status') != 'succeeded' or not prev_node.get('video_id'):
         return None
-    video = session.get(m.VideoRevision, prev_node['video_id'])
+    # Block poisoned carryover propagation when predecessor reference mapping was invalid
+    if prev_node.get('reference_mapping_invalid'):
+        return None
+    prev_shot = session.get(m.StoryboardShot, prev_shot_id)
+    if prev_shot and prev_node.get('inputs_hash') and prev_node.get('inputs_hash') != generation_inputs_hash(session, prev_shot):
+        return None
+    return str(prev_node['video_id'])
+
+
+def _extract_opportunistic_carryover_frame(session, settings, run, shot, entry=None) -> str | None:
+    """Extract Shot N-1's exact final frame for continuity-group frame-0 anchoring (MiniMaxH3AddGuide).
+
+    Only activates for shots sharing a `continuity_group` with Shot N-1 AND
+    refuses to propagate frames from a predecessor whose reference mapping was
+    invalid or whose inputs became stale.
+    """
+    prev_shot_id = _resolve_carryover_source_shot_id(session, run, shot, entry=entry)
+    if not prev_shot_id:
+        return None
+    prev_video_id = _resolve_carryover_source_video_id(session, run, shot, entry=entry)
+    if not prev_video_id:
+        return None
+    video = session.get(m.VideoRevision, prev_video_id)
     if not video or not video.relative_path:
         return None
     try:
