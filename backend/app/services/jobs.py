@@ -236,6 +236,7 @@ async def poll_job(settings, session_factory, job_id):
             # remain visible even if FFmpeg could not process audio events.
             raw_checks=await asyncio.to_thread(inspect_media,raw_dest,settings) if is_cloud_video else None
             raw_decoded=bool(raw_checks and any(c['check_type']=='media_decode' and c['status']=='passed' for c in raw_checks))
+            static_lock_receipt=None
             if is_cloud_video and not raw_decoded:
                 mixing=None;checks=raw_checks
             else:
@@ -243,6 +244,48 @@ async def poll_job(settings, session_factory, job_id):
                 if mixing:
                     data=dest.read_bytes()
                     (logdir/'audio_mix.json').write_text(json.dumps(mixing,ensure_ascii=False,indent=2),encoding='utf-8')
+                params_j = job.parameters_json or {}
+                snap_j = params_j.get('screenplay_snapshot') or {}
+                has_motion_ref = bool(
+                    params_j.get('motion_references')
+                    or params_j.get('reference_videos')
+                    or params_j.get('actual_motion_reference_uploads')
+                )
+                is_static_snap = bool(snap_j.get('static_product_shot'))
+                if not is_static_snap and not has_motion_ref and not is_cloud_video and job.provider == 'comfyui_h3':
+                    shot_snap = snap_j.get('shot') or {}
+                    if snap_j.get('products') and not snap_j.get('participants'):
+                        from app.services.product_continuity import is_static_product_shot as _is_static_shot
+                        is_static_snap = _is_static_shot(
+                            str(shot_snap.get('visual_prompt') or ''),
+                            str(shot_snap.get('action') or ''),
+                            shot_state=snap_j.get('product_state'),
+                        )
+                if is_static_snap and not has_motion_ref and not is_cloud_video and job.provider == 'comfyui_h3' and not settings.h3_demo_mode:
+                    from app.services.static_shot_lock import lock_static_shot_video
+                    shot_snap = snap_j.get('shot') or {}
+                    prompt_for_cam = ' '.join(
+                        str(x or '')
+                        for x in (
+                            shot_snap.get('camera_move'),
+                            shot_snap.get('visual_prompt'),
+                            shot_snap.get('action'),
+                        )
+                    )
+                    static_lock_receipt = await asyncio.to_thread(
+                        lock_static_shot_video,
+                        dest,
+                        prompt_text=prompt_for_cam,
+                        ffmpeg_path=settings.ffmpeg_path,
+                        ffprobe_path=settings.ffprobe_path,
+                        work_dir=logdir,
+                    )
+                    if static_lock_receipt:
+                        data = dest.read_bytes()
+                        (logdir / 'static_shot_lock.json').write_text(
+                            json.dumps(static_lock_receipt, ensure_ascii=False, indent=2),
+                            encoding='utf-8',
+                        )
                 checks = await asyncio.to_thread(inspect_media, dest, settings)
             from app.services.cinematic_quality import inspect_generated
             checks.extend(inspect_generated(job,checks))
@@ -292,6 +335,7 @@ async def poll_job(settings, session_factory, job_id):
                                  'reference_manifest':job.parameters_json.get('reference_manifest'),
                                  'actual_reference_uploads':job.parameters_json.get('actual_reference_uploads',[]),
                                  'actual_workflow_sha256':job.parameters_json.get('actual_workflow_sha256'),
+                                 **({'static_shot_lock': static_lock_receipt} if static_lock_receipt else {}),
                                  **({'workflow_receipt': _direct_h3_workflow_receipt(job, result)} if job.provider == 'comfyui_h3' else {})}
             if snapshot:
                 service=session.get(AIService,snapshot['service_id'])

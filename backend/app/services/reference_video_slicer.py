@@ -314,8 +314,9 @@ def plan_monotonic_shot_slices(
     n = len(all_shot_durations)
     if n == 0:
         return []
+    from app.services.product_continuity import normalize_continuity_group
     groups: list[str | None] = [
-        (str(continuity_groups[i]).strip() or None)
+        normalize_continuity_group(continuity_groups[i])
         if continuity_groups and i < len(continuity_groups) and continuity_groups[i]
         else None
         for i in range(n)

@@ -1,0 +1,259 @@
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from app.services.parser import DeterministicScriptParser
+from app.services.product_continuity import (
+    build_product_definition_line,
+    infer_sequence_product_states,
+    is_intact_non_deforming_shot,
+    is_static_product_shot,
+    normalize_continuity_group,
+    sanitize_context_for_rigid_shot,
+    sanitize_non_deforming_shot_text,
+    sanitize_product_name_for_rigid_shot,
+)
+from app.services.static_shot_lock import (
+    infer_static_camera_motion,
+    inspect_intact_shot_physics,
+    lock_static_shot_video,
+)
+from app.services.studio_pipeline import _resolve_carryover_source_shot_id
+
+
+def test_continuity_group_placeholder_wu_never_chains_carryover():
+    for placeholder in ("", " ", "无", "无连续组", "独立", "独立镜头", "none", "None", "NULL", "N/A", "-", "—"):
+        assert normalize_continuity_group(placeholder) is None
+    assert normalize_continuity_group("squeeze_main") == "squeeze_main"
+    assert normalize_continuity_group("  group_a  ") == "group_a"
+
+    # Real dino22-style script where every independent shot writes `连续组：无`
+    script = """【全局设定】
+风格：9:16写实竖屏带货视频。
+
+镜头1（0-3秒）
+画面主体：手掌悬停在恐龙蛋上方，未施加挤压力，蛋体自然静立无形变。
+产品状态：完好
+连续组：无
+
+镜头2（3-6秒）
+画面主体：硬切展示单手托起完好恐龙蛋展示晶莹外壳，无挤压无形变。
+产品状态：完好
+连续组：无
+
+镜头3（6-9秒）
+画面主体：无手部入画，三枚恐龙蛋安静竖立在厨房石英石岛台上，镜头平稳微后拉定格。
+产品状态：完好
+连续组：无
+"""
+    parsed = DeterministicScriptParser().parse(script)
+    assert len(parsed["shot_continuity"]) == 3
+    for st in parsed["shot_continuity"]:
+        assert st["continuity_group"] is None
+
+    # Pre-existing DB metadata that already stored `"continuity_group": "无"` is also sanitized
+    seq = infer_sequence_product_states(
+        [
+            {"scene_title": "S1", "visual_prompt": "手掌轻放", "action": ""},
+            {"scene_title": "S2", "visual_prompt": "硬切展示", "action": ""},
+        ],
+        explicit_metas=[
+            {"state_before": "intact", "state_after": "intact", "continuity_group": "无", "shape_restoration_allowed": True},
+            {"state_before": "intact", "state_after": "intact", "continuity_group": "无", "shape_restoration_allowed": True},
+        ],
+    )
+    assert seq[0]["continuity_group"] is None
+    assert seq[1]["continuity_group"] is None
+
+    # Even if an old in-flight StudioRun node already had `continuity_group: "无"` + `carryover_from_shot_id`,
+    # `_resolve_carryover_source_shot_id` refuses to chain it.
+    class _DummySession:
+        def get(self, *_a, **_kw):
+            return None
+
+    run = SimpleNamespace(snapshot_json={"shot_ids": ["s1", "s2"]}, nodes_json=[])
+    shot2 = SimpleNamespace(id="s2", visual_prompt="手掌托举恐龙蛋", action="展示")
+    old_poisoned_entry = {"continuity_group": "无", "carryover_from_shot_id": "s1"}
+    assert _resolve_carryover_source_shot_id(_DummySession(), run, shot2, entry=old_poisoned_entry) is None
+
+    # Hands-off static closing shot NEVER receives carryover even if an explicit entry tried to pass it
+    static_shot = SimpleNamespace(
+        id="s3",
+        visual_prompt="无手部入画，恐龙蛋安静竖立在桌面上，镜头平稳微后拉定格。",
+        action="静态展示",
+    )
+    assert _resolve_carryover_source_shot_id(
+        _DummySession(),
+        run,
+        static_shot,
+        entry={"continuity_group": "valid_grp", "carryover_from_shot_id": "s2"},
+    ) is None
+
+
+def test_positive_prompt_detox_removes_squishy_and_pink_elephant_tokens():
+    assert sanitize_product_name_for_rigid_shot("恐龙蛋捏捏22") == "恐龙蛋22"
+    assert sanitize_product_name_for_rigid_shot("圣诞树捏捏乐") == "圣诞树"
+    assert "捏捏" not in sanitize_product_name_for_rigid_shot("捏捏3")
+    assert sanitize_product_name_for_rigid_shot("玫瑰花透明长条2") == "玫瑰花透明长条2"
+
+    # Intact handling shot with negated pressure phrasing is classified as intact_non_deforming
+    hover_vp = "手掌缓慢靠近恐龙蛋捏捏22上方微悬停，未施加挤压力，蛋体自然静立无形变。"
+    assert is_static_product_shot(hover_vp, hover_vp, shot_state={"state_before": "intact", "state_after": "intact"}) is False
+    assert is_intact_non_deforming_shot(hover_vp, hover_vp, shot_state={"state_before": "intact", "state_after": "intact"}) is True
+
+    # Active squeeze shot is NOT intact_non_deforming
+    squeeze_vp = "双手拇指与食指用力按压恐龙蛋捏捏，蛋体明显凹陷形变后缓慢回弹。"
+    assert is_intact_non_deforming_shot(squeeze_vp, squeeze_vp, shot_state={"state_before": "intact", "state_after": "deforming"}) is False
+    assert is_intact_non_deforming_shot(squeeze_vp, squeeze_vp, shot_state={"state_before": "intact", "state_after": "intact"}) is False
+
+    # Sanitized shot text removes trigger labels, negative clauses, and `捏捏`
+    cleaned = sanitize_non_deforming_shot_text(
+        "动作轨迹：手掌靠近恐龙蛋捏捏22上方悬停，未施加挤压力。接触与形变：蛋体保持完好无形变，光泽通透。"
+    )
+    for forbidden in ("动作轨迹", "接触与形变", "未施加挤压力", "无形变", "捏捏"):
+        assert forbidden not in cleaned
+    assert "光泽通透" in cleaned
+
+    # Project context sanitization removes `捏捏` from title/style
+    ctx = sanitize_context_for_rigid_shot({"title": "恐龙蛋捏捏22", "notes": ["慢回弹解压玩具"]})
+    assert "捏捏" not in ctx["title"]
+    assert "解压" not in ctx["notes"][0]
+
+    # Product definition line on both static and intact-handling shots is 100% positive & detoxed
+    src = {"product_id": "prd_22", "product_name": "恐龙蛋捏捏22", "purpose": "front", "visible_state": {}}
+    for kwargs in ({"static_shot": True}, {"intact_non_deforming": True}):
+        line = build_product_definition_line(
+            1,
+            src,
+            shot_state={"state_before": "intact", "state_after": "intact"},
+            **kwargs,
+        )
+        assert "恐龙蛋22" in line
+        assert "Preserve its evidenced shape, proportions" in line
+        for forbidden in ("捏捏", "squish", "sagging", "wobbling", "deformation", "soft", "elastic"):
+            assert forbidden not in line.lower()
+
+
+def _make_synthetic_egg_video(
+    out_mp4: Path,
+    ref_png: Path,
+    *,
+    mode: str,
+    width: int = 288,
+    height: int = 512,
+    fps: int = 24,
+    seconds: float = 3.0,
+    with_audio: bool = True,
+) -> None:
+    """Create a real H.264 MP4 with a cyan egg on light background for deterministic physics tests."""
+    import cv2
+    import numpy as np
+
+    # Write reference product photo (cyan egg in center)
+    ref = np.full((256, 256, 3), (235, 235, 235), dtype=np.uint8)
+    cv2.ellipse(ref, (128, 128), (52, 68), 0, 0, 360, (215, 200, 40), -1)  # BGR cyan
+    cv2.imwrite(str(ref_png), ref)
+
+    raw_avi = out_mp4.with_suffix(".avi")
+    fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+    writer = cv2.VideoWriter(str(raw_avi), fourcc, float(fps), (width, height))
+    n_frames = int(round(fps * seconds))
+    for i in range(n_frames):
+        t = i / float(max(1, n_frames - 1))
+        frame = np.full((height, width, 3), (232, 234, 236), dtype=np.uint8)
+        cx, cy = width // 2, height // 2 + 20
+        rx, ry = 54, 70  # nominal h/w = 1.296
+        if mode == "rigid_pan":
+            cx = int(width // 2 + (t - 0.5) * 24)
+        elif mode == "static_sag":
+            # Monotonic sagging from 1.296 down to ~1.02 (-21%)
+            ry = int(round(70 - 11 * t))
+            rx = int(round(54 + 6 * t))
+        elif mode == "mid_squash_bounce":
+            # Spontaneous squash spike at t in [0.38, 0.62] then rebounds
+            if 0.35 <= t <= 0.65:
+                depth = 1.0 - abs(t - 0.50) / 0.15
+                ry = int(round(70 - 11 * depth))
+                rx = int(round(54 + 7 * depth))
+        cv2.ellipse(frame, (cx, cy), (rx, ry), 0, 0, 360, (215, 200, 40), -1)
+        writer.write(frame)
+    writer.release()
+
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(raw_avi)]
+    if with_audio:
+        cmd.extend(["-f", "lavfi", "-i", f"anullsrc=r=44100:cl=stereo:d={seconds:.2f}", "-map", "0:v:0", "-map", "1:a:0"])
+    cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-t", f"{seconds:.2f}"])
+    if with_audio:
+        cmd.extend(["-c:a", "aac", "-shortest"])
+    cmd.append(str(out_mp4))
+    subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+    raw_avi.unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
+def test_layer1_static_shot_lock_eliminates_sagging_and_preserves_audio(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    assert cv2 is not None
+    assert infer_static_camera_motion("镜头平稳微后拉定格") == "zoom_out"
+    assert infer_static_camera_motion("镜头缓慢前推") == "zoom_in"
+    assert infer_static_camera_motion("镜头向右平移") == "pan_right"
+    assert infer_static_camera_motion("镜头向左平移") == "pan_left"
+
+    mp4 = tmp_path / "static_sagging.mp4"
+    ref_png = tmp_path / "ref_cyan_egg.png"
+    _make_synthetic_egg_video(mp4, ref_png, mode="static_sag", with_audio=True)
+
+    # Before Layer 1 lock: physics check detects sagging
+    before = inspect_intact_shot_physics(mp4, [ref_png], is_static=True)
+    assert before["checked"] is True
+    assert before["passed"] is False
+    assert before["violation"] == "static_shot_sagging_or_deformation"
+
+    # Apply Layer 1 lock
+    receipt = lock_static_shot_video(
+        mp4,
+        prompt_text="镜头平稳微后拉定格，无手部入画",
+        work_dir=tmp_path / "work",
+    )
+    assert receipt is not None
+    assert receipt["locked"] is True
+    assert receipt["camera_motion"] == "zoom_out"
+    assert 2.8 <= receipt["duration_seconds"] <= 3.2
+
+    # Verify locked clip still has valid video + audio streams
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(mp4)],
+        capture_output=True, text=True, check=True,
+    )
+    stream_types = {line.strip() for line in probe.stdout.splitlines() if line.strip()}
+    assert {"video", "audio"}.issubset(stream_types)
+
+    # After Layer 1 lock: 0% contour deformation
+    after = inspect_intact_shot_physics(mp4, [ref_png], is_static=True)
+    assert after["checked"] is True
+    assert after["passed"] is True
+    assert after["max_rel_deviation"] < 0.04
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
+def test_layer4_opencv_physics_gate_catches_mid_shot_squash_and_passes_rigid_handling(tmp_path: Path):
+    pytest.importorskip("cv2")
+    ref_png = tmp_path / "ref_cyan_egg.png"
+
+    rigid_mp4 = tmp_path / "rigid_handling.mp4"
+    _make_synthetic_egg_video(rigid_mp4, ref_png, mode="rigid_pan", with_audio=False)
+    res_ok = inspect_intact_shot_physics(rigid_mp4, [ref_png], is_static=False)
+    assert res_ok["checked"] is True
+    assert res_ok["passed"] is True
+
+    bad_mp4 = tmp_path / "spontaneous_squash.mp4"
+    _make_synthetic_egg_video(bad_mp4, ref_png, mode="mid_squash_bounce", with_audio=False)
+    res_bad = inspect_intact_shot_physics(bad_mp4, [ref_png], is_static=False)
+    assert res_bad["checked"] is True
+    assert res_bad["passed"] is False
+    assert res_bad["violation"] == "spontaneous_intact_deformation"

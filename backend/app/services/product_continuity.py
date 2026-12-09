@@ -108,6 +108,41 @@ _SINGLE_IMAGE_HINT_RE = re.compile(
 )
 
 
+_NO_CONTINUITY_GROUP_VALUES = frozenset({
+    "",
+    "无",
+    "无连续组",
+    "没有",
+    "独立",
+    "独立镜头",
+    "不连续",
+    "非连续",
+    "none",
+    "null",
+    "nil",
+    "n/a",
+    "na",
+    "false",
+    "-",
+    "--",
+    "—",
+    "–",
+    "/",
+})
+
+
+def normalize_continuity_group(raw: Any) -> str | None:
+    """Normalize explicit continuity_group strings, converting placeholder '无'/'none' to None."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().strip("`'\"“”‘’()（）[]【】")
+    if not cleaned:
+        return None
+    if cleaned.lower() in _NO_CONTINUITY_GROUP_VALUES:
+        return None
+    return cleaned
+
+
 def strip_global_context_block(text: str) -> str:
     """Remove appended `全局一致设定：...` suffix so per-shot state inference reads only this shot."""
     raw = str(text or "")
@@ -165,7 +200,7 @@ def infer_shot_product_state(
     combined = "\n".join(part for part in (scene_title, shot_visual, action) if part).strip()
 
     exp_before, exp_after = parse_explicit_product_state(explicit_state)
-    exp_group = (explicit_group or "").strip() or None
+    exp_group = normalize_continuity_group(explicit_group)
     explicit_source = bool(exp_before or exp_after or exp_group)
 
     has_rebound = bool(_REBOUND_RE.search(combined))
@@ -272,7 +307,7 @@ def infer_sequence_product_states(
             states.append({
                 "state_before": str(exp["state_before"]),
                 "state_after": str(exp["state_after"]),
-                "continuity_group": (str(exp["continuity_group"]).strip() or None) if exp.get("continuity_group") else None,
+                "continuity_group": normalize_continuity_group(exp.get("continuity_group")),
                 "shape_restoration_allowed": bool(exp["shape_restoration_allowed"]),
                 "packaging_stage": str(exp.get("packaging_stage") or "bare"),
                 "explicit_source": bool(exp.get("explicit_source", False)),
@@ -429,12 +464,161 @@ def select_product_images_for_shot(
     return [item[3] for item in pool[:cap]]
 
 
+_NO_HAND_CLAUSE_RE = re.compile(r"(?:无手部(?:入画|接触)?|无人手(?:入画|接触)?|没有手部|no\s+hands?)", re.IGNORECASE)
+_ACTIVE_HAND_OR_INTERACTION_RE = re.compile(
+    r"(?:按压|挤压|揉捏|捏住|捏扁|捏压|掰开|拿起|取出|托着|托举|掀开|打开|轻拨|撕开|旋转|轻按|抬起|放下|摇晃|拉扯|拉伸|拉长|"
+    r"双手|右手|左手|手指|指尖|指腹|拇指|食指|手掌|掌心|单手|人手|手部|"
+    r"\bsqueez\w*|\bpress\w*|\bknead\w*|\bsquish\w*|\bstretch\w*|\bhold\w*|\bhands?\b|\bfingers?\b|\bunbox\w*)",
+    re.IGNORECASE,
+)
+_STATIC_REST_CUE_RE = re.compile(
+    r"(?:静置|静立|安静|定格|收尾|摆在|摆放|陈列|无手部|无人手|静止|稳稳立|保持静止|保持固定|竖立在|轻立在|平放在|留白|"
+    r"\bstill[- ]?life\b|\bmotionless\b|\bstatic\b|\bresting\b)",
+    re.IGNORECASE,
+)
+_STATIC_TRIGGER_LABEL_RE = re.compile(r"(?:接触与形变|动作轨迹)\s*[：:]\s*")
+
+_SQUISHY_NAME_TOKENS_RE = re.compile(
+    r"(?:捏捏乐|捏捏玩具|捏捏|慢回弹|解压玩具|解压神器|解压|软胶|软泥|硅胶捏|硅胶玩具|"
+    r"\bsquishy\b|\bsquish(?:ing|ed)?\b|\bstress\s*ball\b|\bslime\b|\bclay\b)",
+    re.IGNORECASE,
+)
+
+_NEGATED_DEFORM_CLAUSE_RE = re.compile(
+    r"(?:(?:手指|指尖|手掌|双手|人手)?(?:未施加(?:任何)?挤压力|未施加压力|未施压|不施压|无挤压力|不挤压|无挤压|未挤压|不按压|未按压|不捏压|未捏压)|"
+    r"(?:蛋体|产品|玩具|本体|表面|整体)?(?:保持完好|自然静立)?(?:无任何形变|无形变|无变形|不变形|未变形|无凹陷|不凹陷|形态不变|保持不变形|无软塌|不塌陷|无自发形变|零形变)|"
+    r"no\s+(?:deformation|squishing|sagging|wobbling|shape\s+change)|"
+    r"zero\s+(?:deformation|squishing|sagging|wobbling|shape\s+change|self[- ]?motion)|"
+    r"without\s+(?:squeezing|pressing|squishing|deforming))",
+    re.IGNORECASE,
+)
+
+_ACTIVE_INTACT_DISQUALIFIER_RE = re.compile(
+    r"(?:按压|挤压|揉捏|捏扁|捏压|压扁|压实|压平|捏碎|压碎|捏裂|按裂|挤裂|搓揉|轻按|轻捏|轻压|轻戳|按下去|"
+    r"拉扯|拉伸|拉长|扯开|撕开|切开|剪开|掰开|拆碎|挤出|融化|化开|涂抹|"
+    r"形变|变形|凹陷|回弹|复原|弹回|软弹|弹动|裂纹|开裂|破裂|"
+    r"\bsqueez\w*|\bpress\w*|\bknead\w*|\bsquish\w*|\bcrush\w*|\bflatten\w*|\bdeform\w*|"
+    r"\bcrack\w*|\bstretch\w*|\brebound\w*|\bpoke\w*|\bwobbl\w*|\bjiggl\w*|\bslic\w*|\bmelt\w*)",
+    re.IGNORECASE,
+)
+
+_PINK_ELEPHANT_PRESSURE_RE = re.compile(
+    r"(?:(?:手指|指尖|手掌|双手|人手)?(?:未施加(?:任何)?挤压力|未施加压力|未施压|不施压|无挤压力|不挤压|无挤压|未挤压|不按压|未按压|不捏压|未捏压))[，,、；;。]?",
+    re.IGNORECASE,
+)
+
+_PINK_ELEPHANT_DEFORM_RE = re.compile(
+    r"(?:(?:无任何形变|无形变|无变形|不变形|未变形|无凹陷|不凹陷|形态不变|保持不变形|无软塌|不塌陷|无自发形变|零形变))[，,、；;。]?",
+    re.IGNORECASE,
+)
+
+
+def sanitize_product_name_for_rigid_shot(product_name: str) -> str:
+    """Remove squishy/soft-toy lexical triggers from product names on non-deforming shots.
+
+    MiniMax H3 does not support negative prompts, so putting tokens like `捏捏` or
+    `squishy` into positive subject definitions biases the model toward spontaneous
+    squashing even on hands-off static shots.
+    """
+    raw = str(product_name or "").strip()
+    if not raw:
+        return "collectible item"
+    cleaned = _SQUISHY_NAME_TOKENS_RE.sub("", raw)
+    cleaned = re.sub(r"[\s_\-]+", " ", cleaned).strip(" -_、，,")
+    # If removing squishy words leaves only digits/punctuation (e.g. "捏捏3" -> "3"), use a neutral solid noun
+    if not cleaned or re.fullmatch(r"[\d\s.#\-_/]+", cleaned):
+        return f"collectible display item {cleaned}".strip() if cleaned else "collectible display item"
+    return cleaned
+
+
+def is_static_product_shot(
+    visual_prompt: str,
+    action: str = "",
+    *,
+    shot_state: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when a product shot is a hands-off static/resting showcase (no physical manipulation)."""
+    if isinstance(shot_state, Mapping):
+        if shot_state.get("state_before") in {"deforming", "unboxing", "restoring"}:
+            return False
+        if shot_state.get("state_after") in {"deforming", "unboxing", "restoring"}:
+            return False
+    combined = f"{strip_global_context_block(visual_prompt)} {strip_global_context_block(action)}".strip()
+    if not combined:
+        return False
+    # Strip explicit "no hands" phrases before checking for hand/interaction terms.
+    sanitized = _NO_HAND_CLAUSE_RE.sub(" ", combined)
+    if _ACTIVE_HAND_OR_INTERACTION_RE.search(sanitized):
+        return False
+    return bool(_STATIC_REST_CUE_RE.search(combined))
+
+
+def is_intact_non_deforming_shot(
+    visual_prompt: str,
+    action: str = "",
+    *,
+    shot_state: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when the product remains intact and undeformed (static OR gentle handling/unboxing)."""
+    if isinstance(shot_state, Mapping):
+        if shot_state.get("state_before") in {"deforming", "deformed", "consumed", "restoring"}:
+            return False
+        if shot_state.get("state_after") in {"deforming", "deformed", "consumed", "restoring"}:
+            return False
+        if shot_state.get("shape_restoration_allowed") is False:
+            return False
+    combined = f"{strip_global_context_block(visual_prompt)} {strip_global_context_block(action)}".strip()
+    if not combined:
+        return False
+    if is_static_product_shot(visual_prompt, action, shot_state=shot_state):
+        return True
+    # Strip explicit negations (e.g. "未施加挤压力", "无形变") before testing for active deformation verbs
+    without_negations = _NEGATED_DEFORM_CLAUSE_RE.sub(" ", combined)
+    if _ACTIVE_INTACT_DISQUALIFIER_RE.search(without_negations):
+        return False
+    return True
+
+
+def sanitize_non_deforming_shot_text(text: str) -> str:
+    """Remove pink-elephant deformation triggers & squishy tokens from non-deforming shot text."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    cleaned = _STATIC_TRIGGER_LABEL_RE.sub("", raw)
+    cleaned = _PINK_ELEPHANT_PRESSURE_RE.sub("", cleaned)
+    cleaned = _PINK_ELEPHANT_DEFORM_RE.sub("轮廓挺括饱满、稳固清晰，", cleaned)
+    cleaned = _SQUISHY_NAME_TOKENS_RE.sub("", cleaned)
+    cleaned = re.sub(r"([，,、；;])\s*[，,、；;]+", r"\1", cleaned)
+    cleaned = re.sub(r"([：:])\s*[，,、；;]+", r"\1", cleaned)
+    cleaned = re.sub(r"[，,、；;]+([。！？])", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def strip_static_deformation_trigger_labels(text: str) -> str:
+    """Remove boilerplate `接触与形变：` / `动作轨迹：` labels and pink-elephant phrases on non-deforming shots."""
+    return sanitize_non_deforming_shot_text(text)
+
+
+def sanitize_context_for_rigid_shot(obj: Any) -> Any:
+    """Recursively strip squishy trigger tokens from JSON-serializable project context on non-deforming shots."""
+    if isinstance(obj, str):
+        return sanitize_non_deforming_shot_text(obj)
+    if isinstance(obj, list):
+        return [sanitize_context_for_rigid_shot(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: sanitize_context_for_rigid_shot(v) for k, v in obj.items()}
+    return obj
+
+
 def build_product_definition_line(
     picture_index: int,
     source: Mapping[str, Any],
     *,
     shot_state: Mapping[str, Any] | None = None,
     has_frame0_anchor: bool = False,
+    static_shot: bool = False,
+    intact_non_deforming: bool = False,
 ) -> str:
     """Build `<Picture i>` definition wording, decoupling identity from shape when deforming."""
     product_id = str(source.get("product_id") or "")
@@ -452,6 +636,30 @@ def build_product_definition_line(
             f"purpose {purpose}. The product is in an active or continuing deformed state ({before} -> {after}). "
             f"DO NOT restore its intact, upright, or factory-new shape; follow <Video 1>{anchor_clause} and the shot action "
             f"for its current squished/deformed silhouette, creases, and physical trajectory. "
+            f"Do not copy incidental background people or hands, add unsupported accessories, "
+            f"or transfer its appearance to another product. Declared visibility: {visible_json}"
+        )
+
+    if static_shot:
+        safe_name = sanitize_product_name_for_rigid_shot(product_name)
+        return (
+            f"<Picture {picture_index}> defines only product {product_id} ({safe_name}), "
+            f"purpose {purpose}. Preserve its evidenced shape, proportions, colors, packaging and structural details. "
+            f"These photos are the appearance authority over conflicting generic descriptions. "
+            f"The product is a solid, rigid collectible display object resting completely motionless on the surface "
+            f"with locked geometry and fixed crisp edges throughout the entire shot. "
+            f"Do not copy incidental background people or hands, add unsupported accessories, "
+            f"or transfer its appearance to another product. Declared visibility: {visible_json}"
+        )
+
+    if intact_non_deforming:
+        safe_name = sanitize_product_name_for_rigid_shot(product_name)
+        return (
+            f"<Picture {picture_index}> defines only product {product_id} ({safe_name}), "
+            f"purpose {purpose}. Preserve its evidenced shape, proportions, colors, packaging and structural details. "
+            f"These photos are the appearance authority over conflicting generic descriptions. "
+            f"The product holds a firm, solid, rigid structure and constant silhouette throughout the shot "
+            f"while following the written placement or gentle handling. "
             f"Do not copy incidental background people or hands, add unsupported accessories, "
             f"or transfer its appearance to another product. Declared visibility: {visible_json}"
         )

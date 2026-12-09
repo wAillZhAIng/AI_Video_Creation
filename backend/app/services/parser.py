@@ -771,7 +771,8 @@ def enforce_max_shot_duration(
             parts += 1
             sub_dur = round(dur / parts, 2)
 
-        split_group = str(meta.get("explicit_group") or meta.get("continuity_group") or "").strip() or f"split_shot_{idx + 1}"
+        from app.services.product_continuity import normalize_continuity_group
+        split_group = normalize_continuity_group(meta.get("explicit_group") or meta.get("continuity_group")) or f"split_shot_{idx + 1}"
         for part_i in range(parts):
             cloned = dict(shot)
             cloned["order"] = len(out_shots) + 1

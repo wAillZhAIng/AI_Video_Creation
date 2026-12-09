@@ -340,11 +340,13 @@ def create_pipeline(session, settings, project_id, options, *, prior_quality=Non
             dependencies = ['keyframe:'+shot.id]
         video_dependencies = list(dependencies)
         cur_state = shot_continuity_states[shot_idx] if shot_idx < len(shot_continuity_states) else {}
-        cur_group = cur_state.get('continuity_group')
+        from app.services.product_continuity import is_static_product_shot as _is_static_shot, normalize_continuity_group as _norm_group
+        cur_group = _norm_group(cur_state.get('continuity_group'))
+        cur_is_static = _is_static_shot(shot.visual_prompt or '', shot.action or '', shot_state=cur_state)
         carryover_from_shot_id = None
-        if auto_carryover_enabled and cur_group and shot_idx > 0:
+        if auto_carryover_enabled and cur_group and not cur_is_static and shot_idx > 0:
             prev_state = shot_continuity_states[shot_idx - 1]
-            if prev_state.get('continuity_group') == cur_group:
+            if _norm_group(prev_state.get('continuity_group')) == cur_group:
                 prev_shot_id = shots[shot_idx - 1].id
                 video_dep = 'video:' + prev_shot_id
                 if video_dep not in video_dependencies:
@@ -961,6 +963,101 @@ async def _video(app, session, settings, run, entry, dispatch):
         if job.parameters_json.get('reference_videos_fingerprint', references_fingerprint([])) != frozen_reference_fingerprint:
             raise AppError(409, 'studio_reference_video_stale', '本镜任务的原生参考视频冻结快照不匹配；旧视频保留，请新建增量制作')
         _valid_video(session, settings, video)
+        params_j = job.parameters_json or {}
+        snap_j = params_j.get('screenplay_snapshot') or {}
+        has_motion_ref = bool(
+            params_j.get('motion_references')
+            or frozen_references
+            or params_j.get('actual_motion_reference_uploads')
+        )
+        already_static_locked = bool((video.metadata_json or {}).get('static_shot_lock', {}).get('locked'))
+        if (
+            not has_motion_ref
+            and not already_static_locked
+            and not settings.h3_demo_mode
+            and job.provider == 'comfyui_h3'
+        ):
+            is_static = bool(snap_j.get('static_product_shot'))
+            is_intact_non_deforming = bool(snap_j.get('intact_non_deforming_shot'))
+            if 'intact_non_deforming_shot' not in snap_j and snap_j.get('products') and not snap_j.get('participants'):
+                from app.services.product_continuity import (
+                    is_intact_non_deforming_shot as _is_intact_shot,
+                    is_static_product_shot as _is_static_shot,
+                )
+                _ps = snap_j.get('product_state')
+                is_static = _is_static_shot(shot.visual_prompt or '', shot.action or '', shot_state=_ps)
+                is_intact_non_deforming = _is_intact_shot(shot.visual_prompt or '', shot.action or '', shot_state=_ps)
+            if is_intact_non_deforming:
+                from app.services.product_library import shot_references
+                from app.services.static_shot_lock import inspect_intact_shot_physics
+                ref_paths = [
+                    str(r['absolute_path'])
+                    for r in shot_references(session, settings, shot)
+                    if r.get('absolute_path')
+                ]
+                if ref_paths:
+                    video_abs = safe_media_path(settings.media_root, video.relative_path, must_exist=True)
+                    physics_report = await asyncio.to_thread(
+                        inspect_intact_shot_physics,
+                        video_abs,
+                        ref_paths,
+                        is_static=is_static,
+                    )
+                    physics_retries = int(entry.get('physics_retry_count') or 0)
+                    max_physics_retries = 2
+                    if physics_report.get('checked') and not physics_report.get('passed'):
+                        if physics_retries < max_physics_retries:
+                            dev_pct = round(float(physics_report.get('max_rel_deviation') or 0.0) * 100.0, 1)
+                            thr_pct = round(float(physics_report.get('threshold') or 0.0) * 100.0, 1)
+                            video.review_status = 'rejected'
+                            video.review_reason = (
+                                f'自动物理质检拦截：完好非形变镜头出现异常自发形变'
+                                f'（轮廓高宽比偏差 {dev_pct}% > 阈值 {thr_pct}%），已自动换种重生成'
+                            )
+                            video.metadata_json = {
+                                **(video.metadata_json or {}),
+                                'physics_gate': {
+                                    **physics_report,
+                                    'action': 'auto_retry',
+                                    'retry_number': physics_retries + 1,
+                                },
+                            }
+                            entry['physics_retry_count'] = physics_retries + 1
+                            entry.pop('seed', None)
+                            entry.update(status='pending', child_id=None, video_id=None, error=None, code=None)
+                            session.add(m.AuditEvent(
+                                object_type='shot',
+                                object_id=shot.id,
+                                action='intact_physics_gate_retry',
+                                details_json={
+                                    'run_id': run.id,
+                                    'video_id': video.id,
+                                    'retry': physics_retries + 1,
+                                    'physics_gate': physics_report,
+                                },
+                            ))
+                            return
+                        video.metadata_json = {
+                            **(video.metadata_json or {}),
+                            'physics_gate': {
+                                **physics_report,
+                                'action': 'fail_open_after_max_retries',
+                                'retries_used': physics_retries,
+                            },
+                        }
+                        session.add(m.AuditEvent(
+                            object_type='shot',
+                            object_id=shot.id,
+                            action='intact_physics_gate_fail_open',
+                            details_json={
+                                'run_id': run.id,
+                                'video_id': video.id,
+                                'retries_used': physics_retries,
+                                'physics_gate': physics_report,
+                            },
+                        ))
+                    else:
+                        video.metadata_json = {**(video.metadata_json or {}), 'physics_gate': physics_report}
         entry.update(status='succeeded', video_id=video.id, inputs_hash=generation_inputs_hash(session, shot))
         video.metadata_json = {**video.metadata_json, 'studio_scope': {'run_id': run.id, **ACCEPTANCE}}
         return
@@ -1302,8 +1399,28 @@ async def _advance_pipeline(app, settings, session, run):
 
 def _resolve_carryover_source_shot_id(session, run, shot, entry=None) -> str | None:
     """Return immediate Shot N-1 ID ONLY when Shot N continues Shot N-1 in the same continuity_group."""
+    from app.services.product_continuity import (
+        infer_sequence_product_states,
+        is_static_product_shot,
+        normalize_continuity_group,
+    )
+
+    # Never inject a predecessor tail frame into a hands-off static showcase shot
+    shot_vp = getattr(shot, 'visual_prompt', '') or ''
+    shot_act = getattr(shot, 'action', '') or ''
+    cur_ps = None
+    if callable(getattr(session, 'scalar', None)):
+        cur_detail = session.scalar(select(m.ShotDetail).where(m.ShotDetail.shot_id == shot.id))
+        cur_prod = ((cur_detail.source_json or {}).get('production') or {}) if cur_detail else {}
+        if isinstance(cur_prod.get('product_state'), dict):
+            cur_ps = cur_prod.get('product_state')
+    if is_static_product_shot(shot_vp, shot_act, shot_state=cur_ps):
+        return None
+
     if isinstance(entry, dict) and entry.get('carryover_from_shot_id'):
-        return str(entry['carryover_from_shot_id'])
+        if 'continuity_group' not in entry or normalize_continuity_group(entry.get('continuity_group')):
+            return str(entry['carryover_from_shot_id'])
+        return None
     shot_ids = list((run.snapshot_json or {}).get('shot_ids') or [])
     if len(shot_ids) < 2 or shot.id not in shot_ids:
         return None
@@ -1313,7 +1430,6 @@ def _resolve_carryover_source_shot_id(session, run, shot, entry=None) -> str | N
     ordered_shots = [s for sid in shot_ids if (s := session.get(m.StoryboardShot, sid)) is not None]
     if len(ordered_shots) != len(shot_ids):
         return None
-    from app.services.product_continuity import infer_sequence_product_states
 
     explicit_ranges = []
     explicit_states = []
@@ -1329,8 +1445,8 @@ def _resolve_carryover_source_shot_id(session, run, shot, entry=None) -> str | N
         time_ranges=explicit_ranges,
         explicit_metas=explicit_states,
     )
-    cur_group = seq_states[idx].get('continuity_group')
-    prev_group = seq_states[idx - 1].get('continuity_group')
+    cur_group = normalize_continuity_group(seq_states[idx].get('continuity_group'))
+    prev_group = normalize_continuity_group(seq_states[idx - 1].get('continuity_group'))
     if cur_group and prev_group == cur_group:
         return shot_ids[idx - 1]
     return None
