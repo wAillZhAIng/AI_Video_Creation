@@ -339,8 +339,13 @@ async def visual_tick(settings,session_factory,visual_id=None):
 
 
 async def visual_worker(settings,session_factory):
+    from app.services.global_task_control import is_globally_paused
     while True:
-        try:await visual_tick(settings,session_factory)
+        try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(1.5)
+                continue
+            await visual_tick(settings,session_factory)
         except asyncio.CancelledError:raise
         except Exception:
             import logging

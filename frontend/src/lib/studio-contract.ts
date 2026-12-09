@@ -21,7 +21,7 @@ export interface PipelineStart {
   shot_ids?: (string)[] | null;
   prompt_overrides?: Record<string, any>;
   reference_image_ids?: Record<string, any>;
-  reference_video_defaults?: (MotionReferenceInput)[];
+  reference_video_defaults?: Record<string, any>[];
   shot_reference_video_overrides?: Record<string, any>;
   motion_reference_overrides?: Record<string, any>;
   max_retries?: number;

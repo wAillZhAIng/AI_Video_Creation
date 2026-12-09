@@ -1230,9 +1230,14 @@ def recover_interrupted_jobs(factory):
 
 
 async def screenplay_worker(settings,factory):
+    from app.services.global_task_control import is_globally_paused
     recover_interrupted_jobs(factory)
     while True:
-        try:await screenplay_tick(settings,factory)
+        try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(1.5)
+                continue
+            await screenplay_tick(settings,factory)
         except asyncio.CancelledError:raise
         except Exception:logging.getLogger(__name__).exception('Screenplay worker failed; no automatic model resubmission')
         await asyncio.sleep(1)

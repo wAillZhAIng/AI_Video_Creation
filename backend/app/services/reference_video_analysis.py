@@ -611,10 +611,14 @@ def recover_interrupted(session):
 
 
 async def reference_video_worker(settings, factory):
+    from app.services.global_task_control import is_globally_paused
     with factory() as session:
         recover_interrupted(session)
     while True:
         try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(1.5)
+                continue
             await reference_video_tick(settings, factory)
         except asyncio.CancelledError:
             raise

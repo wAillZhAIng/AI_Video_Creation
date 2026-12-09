@@ -636,8 +636,12 @@ async def advance_experiment(app, settings, session, experiment):
 
 
 async def model_lab_worker(app, settings, session_factory):
+    from app.services.global_task_control import is_globally_paused
     while True:
         try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(2)
+                continue
             with session_factory() as session:
                 experiments = list(session.scalars(select(ModelExperiment).where(ModelExperiment.status.in_(['queued', 'running'])).order_by(ModelExperiment.created_at)))
                 for experiment in experiments: await advance_experiment(app, settings, session, experiment)

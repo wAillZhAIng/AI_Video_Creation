@@ -400,8 +400,12 @@ async def advance_run(app, settings, session, run):
 
 
 async def production_worker(app, settings, session_factory):
+    from app.services.global_task_control import is_globally_paused
     while True:
         try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(2)
+                continue
             with session_factory() as session:
                 for run in session.scalars(select(m.ProductionRun).where(
                         m.ProductionRun.status.not_in(_CLOSED)).order_by(m.ProductionRun.created_at)):

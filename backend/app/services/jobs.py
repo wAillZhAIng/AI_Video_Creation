@@ -388,9 +388,13 @@ def recheck_cloud_duration_warning(session, settings, video):
 
 async def worker(settings: Settings, session_factory):
     from app.services.composition import recover_interrupted_compositions
+    from app.services.global_task_control import is_globally_paused
     compositions_recovered = False
     while True:
         try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(1.5)
+                continue
             if not compositions_recovered:
                 recover_interrupted_compositions(session_factory)
                 compositions_recovered = True

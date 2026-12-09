@@ -1398,9 +1398,13 @@ def _extract_opportunistic_carryover_frame(session, settings, run, shot, entry=N
 
 
 async def studio_worker(app, settings, session_factory):
+    from app.services.global_task_control import is_globally_paused
     startup_reconciled = False
     while True:
         try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(1.5)
+                continue
             if not startup_reconciled:
                 try:
                     from app.services.jobs import reconcile_comfy_jobs_on_startup

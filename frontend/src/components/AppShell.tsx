@@ -3,8 +3,11 @@ import {
   Boxes,
   Clapperboard,
   Gauge,
+  LoaderCircle,
   Menu,
   PanelLeftClose,
+  PauseCircle,
+  PlayCircle,
   PlaySquare,
   Send,
   Settings,
@@ -16,8 +19,9 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { NavLink, useLocation } from "react-router-dom";
-import { api, MODEL_CONNECTIONS_RECHECKED } from "../lib/api";
-import type { ProviderHealth, ProviderMode } from "../lib/types";
+import { api, GLOBAL_TASK_CONTROL_CHANGED, MODEL_CONNECTIONS_RECHECKED } from "../lib/api";
+import type { GlobalTaskControlStatus, ProviderHealth, ProviderMode } from "../lib/types";
+import { useToast } from "./ToastProvider";
 import { Badge } from "./ui";
 
 const navigation = [
@@ -53,12 +57,52 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
   const [health, setHealth] = useState<ProviderHealth | null>(null);
   const [backend, setBackend] = useState<"checking" | "reachable" | "unreachable">("checking");
+  const [taskControl, setTaskControl] = useState<GlobalTaskControlStatus | null>(null);
+  const [controlBusy, setControlBusy] = useState<"pause" | "resume" | null>(null);
   const probeSequence = useRef(0);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const location = useLocation();
+  const { notify } = useToast();
   const projectId = new URLSearchParams(location.search).get('project')?.trim();
   const navigationTarget = (path: string) => projectId && projectNavigation.has(path)
     ? `${path}?${new URLSearchParams({project: projectId}).toString()}` : path;
+
+  const refreshTaskControl = useCallback(async () => {
+    try {
+      const next = await api.getGlobalTaskControl(AbortSignal.timeout(8_000));
+      setTaskControl(next);
+    } catch {
+      // Keep last known control state when polling fails transiently.
+    }
+  }, []);
+
+  const handleGlobalPause = useCallback(async () => {
+    setControlBusy("pause");
+    try {
+      const res = await api.pauseAllTasks();
+      setTaskControl(res);
+      const count = res.total_affected ?? 0;
+      notify(`最高权限一键暂停已生效：已暂停 ${count} 项任务并拦截全站队列`, "info");
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : "一键暂停失败", "error");
+    } finally {
+      setControlBusy(null);
+    }
+  }, [notify]);
+
+  const handleGlobalResume = useCallback(async () => {
+    setControlBusy("resume");
+    try {
+      const res = await api.resumeAllTasks(false);
+      setTaskControl(res);
+      const count = res.total_affected ?? 0;
+      notify(`最高权限一键启动已生效：已恢复/启动 ${count} 项任务`, "success");
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : "一键启动失败", "error");
+    } finally {
+      setControlBusy(null);
+    }
+  }, [notify]);
 
   const refreshHealth = useCallback(async () => {
     const probe = ++probeSequence.current;
@@ -81,14 +125,24 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refreshHealth();
+    void refreshTaskControl();
     const timer = window.setInterval(refreshHealth, 30_000);
+    const controlTimer = window.setInterval(refreshTaskControl, 15_000);
+    const onControlChanged = (event: Event) => {
+      const detail = (event as CustomEvent<GlobalTaskControlStatus>).detail;
+      if (detail) setTaskControl(detail);
+      else void refreshTaskControl();
+    };
     window.addEventListener(MODEL_CONNECTIONS_RECHECKED, refreshHealth);
+    window.addEventListener(GLOBAL_TASK_CONTROL_CHANGED, onControlChanged);
     return () => {
       ++probeSequence.current;
       window.clearInterval(timer);
+      window.clearInterval(controlTimer);
       window.removeEventListener(MODEL_CONNECTIONS_RECHECKED, refreshHealth);
+      window.removeEventListener(GLOBAL_TASK_CONTROL_CHANGED, onControlChanged);
     };
-  }, [refreshHealth]);
+  }, [refreshHealth, refreshTaskControl]);
 
   useEffect(() => setMenuOpen(false), [location.pathname]);
   useEffect(() => {
@@ -177,6 +231,31 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <div className="app-content">
         <header className="topbar">
+          <div className="global-control-bar" role="group" aria-label="最高权限全局任务控制">
+            <button
+              className="button button-danger button-small"
+              type="button"
+              onClick={handleGlobalPause}
+              disabled={controlBusy !== null || backend === "unreachable"}
+              title="最高权限：立即暂停所有状态任务、拦截全站调度并中断 ComfyUI 队列"
+            >
+              {controlBusy === "pause" ? <LoaderCircle className="spin" size={15} /> : <PauseCircle size={15} />}
+              <span>{controlBusy === "pause" ? "正在暂停…" : "一键暂停"}</span>
+            </button>
+            <button
+              className="button button-success button-small"
+              type="button"
+              onClick={handleGlobalResume}
+              disabled={controlBusy !== null || backend === "unreachable"}
+              title="最高权限：解除全站拦截并恢复启动所有已暂停、排队与异常任务"
+            >
+              {controlBusy === "resume" ? <LoaderCircle className="spin" size={15} /> : <PlayCircle size={15} />}
+              <span>{controlBusy === "resume" ? "正在启动…" : "一键启动"}</span>
+            </button>
+            {taskControl?.paused ? (
+              <Badge tone="danger">全局已暂停</Badge>
+            ) : null}
+          </div>
           <div className="topbar-spacer" />
           <button className="provider-control" type="button" onClick={refreshHealth} aria-label="刷新本地模型连接状态" title={health?.error || "本地 MiniMax H3 制作状态"}>
             <span className={`live-dot ${mode}${backend === "unreachable" ? " error" : ""}`} aria-hidden="true" />
@@ -186,6 +265,14 @@ export function AppShell({ children }: { children: ReactNode }) {
             LU
           </div>
         </header>
+        {taskControl?.paused ? (
+          <div className="mode-banner mode-banner-paused" role="status">
+            <strong>最高权限全局暂停生效中</strong>
+            <span>
+              所有后台调度器与 ComfyUI GPU 推理已停止（已暂停 {taskControl.counts?.paused ?? 0} 项任务）。点击「一键启动」即可继续全部任务。
+            </span>
+          </div>
+        ) : null}
         {mode === "demo" ? (
           <div className="mode-banner mode-banner-demo" role="status">
             <strong>DEMO 模拟流程</strong>

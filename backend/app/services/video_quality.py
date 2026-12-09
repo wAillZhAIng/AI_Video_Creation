@@ -495,9 +495,13 @@ def recover_interrupted_quality(factory):
         session.commit()
 
 async def quality_worker(settings,factory):
+    from app.services.global_task_control import is_globally_paused
     recover_interrupted_quality(factory)
     while True:
         try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(1.5)
+                continue
             with factory() as session: pending=[(row.id,bool(row.snapshot_json.get('ai_super_resolution'))) for row in session.scalars(select(QualityRender).where(QualityRender.status=='queued').order_by(QualityRender.created_at).limit(20))]
             for identifier,is_ai in pending:
                 if is_ai:

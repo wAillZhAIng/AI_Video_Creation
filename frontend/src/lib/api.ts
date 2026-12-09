@@ -4,6 +4,7 @@ import type {
   CharacterVersion,
   DashboardSummary,
   GenerationJob,
+  GlobalTaskControlStatus,
   HealthStatus,
   ImportResult,
   Project,
@@ -19,6 +20,7 @@ import type {
 
 const configuredBase = (import.meta.env.VITE_API_BASE_URL ?? "").trim().replace(/\/$/, "");
 export const API_BASE_URL = configuredBase;
+export const GLOBAL_TASK_CONTROL_CHANGED = "video-factory:global-task-control-changed";
 
 type JsonRecord = Record<string, unknown>;
 export type RevisionImageKind = 'character' | 'product';
@@ -371,6 +373,31 @@ const json = (value: unknown) => JSON.stringify(value);
 export const api = {
   getHealth: async (signal?: AbortSignal) =>
     normalizeHealth(unwrap<HealthStatus>(await request("/api/health", { signal }))),
+
+  getGlobalTaskControl: async (signal?: AbortSignal) =>
+    unwrap<GlobalTaskControlStatus>(await request("/api/system/tasks/control", { signal })),
+
+  pauseAllTasks: async (reason?: string) => {
+    const result = unwrap<GlobalTaskControlStatus>(
+      await request("/api/system/tasks/pause-all", {
+        method: "POST",
+        body: json(reason ? { reason } : {}),
+      }),
+    );
+    window.dispatchEvent(new CustomEvent(GLOBAL_TASK_CONTROL_CHANGED, { detail: result }));
+    return result;
+  },
+
+  resumeAllTasks: async (includeFailed = false) => {
+    const result = unwrap<GlobalTaskControlStatus>(
+      await request("/api/system/tasks/resume-all", {
+        method: "POST",
+        body: json({ include_failed: includeFailed }),
+      }),
+    );
+    window.dispatchEvent(new CustomEvent(GLOBAL_TASK_CONTROL_CHANGED, { detail: result }));
+    return result;
+  },
 
   getProviderHealth: async (signal?: AbortSignal) =>
     normalizeProviderHealth(unwrap<ProviderHealth>(await request("/api/providers/h3/health", { signal }))),

@@ -13,6 +13,7 @@ const statusLabels: Record<string, string> = {
   reviewing: "审核中",
   revised: "已创建修订",
   failed: "失败",
+  paused: "已暂停",
   cancelled: "已取消",
   active: "启用",
   inactive: "停用",
@@ -35,7 +36,7 @@ export function statusTone(status?: string | null) {
   if (!status) return "neutral";
   if (["approved", "succeeded", "active", "authorized", "validated", "dry_run_completed", "healthy"].includes(status)) return "success";
   if (["failed", "rejected", "expired", "error"].includes(status)) return "danger";
-  if (["queued", "running", "pending", "pending_review", "needs_review"].includes(status)) return "warning";
+  if (["queued", "running", "pending", "pending_review", "needs_review", "paused"].includes(status)) return "warning";
   return "neutral";
 }
 

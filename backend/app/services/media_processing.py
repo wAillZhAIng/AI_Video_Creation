@@ -470,6 +470,7 @@ async def media_tick(settings,factory):
     await process_task(settings,factory,identifier)
 
 async def media_worker(settings,factory):
+    from app.services.global_task_control import is_globally_paused
     with factory() as session:
         for task in session.scalars(select(m.MediaProcessTask).where(m.MediaProcessTask.status=='running')):
             selected=task.snapshot_json.get('route',{}).get('selected') or {}
@@ -477,7 +478,11 @@ async def media_worker(settings,factory):
             task.error_message='处理进程中断；原输入与任务保留，结果未知的云请求不自动重提'
         session.commit()
     while True:
-        try:await media_tick(settings,factory)
+        try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(1.5)
+                continue
+            await media_tick(settings,factory)
         except asyncio.CancelledError:raise
         except Exception:logging.getLogger(__name__).exception('Media processing worker failed; no automatic resubmission')
         await asyncio.sleep(1)

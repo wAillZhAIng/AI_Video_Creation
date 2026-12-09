@@ -562,8 +562,12 @@ async def process_character_jobs(settings, session_factory):
 
 
 async def character_worker(settings, session_factory):
+    from app.services.global_task_control import is_globally_paused
     while True:
         try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(1.5)
+                continue
             await process_character_jobs(settings, session_factory)
         except asyncio.CancelledError:
             raise

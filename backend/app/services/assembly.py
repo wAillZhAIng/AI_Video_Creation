@@ -463,6 +463,7 @@ def run_render(settings, session_factory, identifier, music_assets=()):
 
 
 async def assembly_worker(settings, session_factory):
+    from app.services.global_task_control import is_globally_paused
     # A restarted process cannot prove its old child outcome; do not replay or fake success.
     with session_factory() as session:
         for row in session.scalars(select(AssemblyRender).where(AssemblyRender.status.in_(['running','cancelling']))):
@@ -471,6 +472,9 @@ async def assembly_worker(settings, session_factory):
         session.commit()
     while True:
         try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(1.5)
+                continue
             with session_factory() as session:
                 gpu_video=session.scalar(select(GenerationJob.id).where(GenerationJob.provider=='comfyui_h3',GenerationJob.status.in_(['queued','running'])).limit(1))
                 gpu_image=session.scalar(select(CharacterGenerationJob.id).where(CharacterGenerationJob.status.in_(['submitting','submitted','running','cancelling']),CharacterGenerationJob.snapshot_json['service_snapshot']['provider'].as_string()=='comfyui').limit(1))

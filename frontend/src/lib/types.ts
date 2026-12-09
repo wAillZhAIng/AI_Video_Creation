@@ -80,6 +80,42 @@ export interface DashboardSummary {
   recentProjects: Project[];
 }
 
+export interface GlobalTaskControlBucket {
+  active: number;
+  queued: number;
+  paused: number;
+  exceptions: number;
+}
+
+export interface GlobalTaskControlCounts extends GlobalTaskControlBucket {
+  total_controllable: number;
+  by_category: Record<string, GlobalTaskControlBucket>;
+}
+
+export interface GlobalTaskControlStatus {
+  paused: boolean;
+  paused_at?: string | null;
+  resumed_at?: string | null;
+  reason?: string | null;
+  last_action?: string | null;
+  last_summary?: {
+    action?: string;
+    at?: string;
+    total_affected?: number;
+    affected_counts?: Record<string, number>;
+    comfyui?: {
+      attempted?: boolean;
+      interrupted?: boolean;
+      cleared?: boolean;
+      error?: string | null;
+    };
+    include_failed?: boolean;
+  };
+  counts: GlobalTaskControlCounts;
+  total_affected?: number;
+  affected_counts?: Record<string, number>;
+}
+
 export interface ScriptRevision {
   id: Id;
   projectId?: Id;

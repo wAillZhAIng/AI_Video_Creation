@@ -7,7 +7,7 @@ from pathlib import Path
 from PIL import Image
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Body, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -18,9 +18,39 @@ from app.core.errors import AppError
 from app.core.paths import safe_media_path
 from app.models import CharacterAsset, CharacterVersion, FinalComposition, Project, PublishingAccount, StoryboardShot, VideoRevision
 from app.schemas import CompositionRequest, FinalDryRunRequest, RevisionRequest
+from app.services.global_task_control import (
+    get_global_task_control_status,
+    pause_all_tasks,
+    resume_all_tasks,
+)
 from app.services.quality import inspect_media
 
 router = APIRouter(prefix="/api")
+
+
+@router.get("/system/tasks/control")
+def system_tasks_control(request: Request, session: Session = Depends(get_db)):
+    return get_global_task_control_status(session, request.app.state.settings)
+
+
+@router.post("/system/tasks/pause-all")
+async def system_tasks_pause_all(
+    request: Request,
+    payload: dict | None = Body(default=None),
+    session: Session = Depends(get_db),
+):
+    reason = str((payload or {}).get("reason") or "").strip() or None
+    return await pause_all_tasks(session, request.app.state.settings, reason=reason)
+
+
+@router.post("/system/tasks/resume-all")
+async def system_tasks_resume_all(
+    request: Request,
+    payload: dict | None = Body(default=None),
+    session: Session = Depends(get_db),
+):
+    include_failed = bool((payload or {}).get("include_failed", False))
+    return await resume_all_tasks(session, request.app.state.settings, include_failed=include_failed)
 
 
 @router.get("/system/status")
