@@ -327,15 +327,6 @@ def collect_task_counts(session: Session) -> dict[str, Any]:
             paused_set={"paused"},
             exc_set=set(),
         )
-    if "FeishuSyncJob" in feishu:
-        fs_statuses = list(session.scalars(select(feishu["FeishuSyncJob"].status)))
-        by_category["feishu_sync_jobs"] = _bucket_counts(
-            fs_statuses,
-            active_set={"claimed", "downloading", "analyzing", "writing_feishu"},
-            queued_set={"queued"},
-            paused_set={"paused"},
-            exc_set=set(),
-        )
 
     totals = {
         "active": sum(c["active"] for c in by_category.values()),
@@ -481,12 +472,8 @@ async def pause_all_tasks(session: Session, settings, *, reason: str | None = No
             _merge_snapshot(snapshot, "feishu_repair_items", row.id, {"prev_status": row.status})
             row.status = "paused"
             _bump("feishu_repair_items")
-    if "FeishuSyncJob" in feishu:
-        FS = feishu["FeishuSyncJob"]
-        for row in session.scalars(select(FS).where(FS.status.in_(["queued", "claimed", "downloading", "analyzing", "writing_feishu"]))):
-            _merge_snapshot(snapshot, "feishu_sync_jobs", row.id, {"prev_status": row.status})
-            row.status = "paused"
-            _bump("feishu_sync_jobs")
+    # Note: Local Feishu script sync (FeishuSyncJob) runs on the user's PC and does not use cloud GPU,
+    # so global pause intentionally leaves FeishuSyncJob unblocked.
 
     total_affected = sum(affected.values())
     summary = {

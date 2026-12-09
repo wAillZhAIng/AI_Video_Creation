@@ -276,20 +276,15 @@ def test_global_pause_and_resume_all_states(tmp_path):
                 assert session.get(m.FeishuGenerationQueueItem, ids["feishu"]["item_running"]).status == "paused"
                 assert session.get(m.FeishuGenerationQueueItem, ids["feishu"]["item_queued"]).status == "paused"
                 assert session.get(m.FeishuRepairItem, ids["feishu"]["rep_queued"]).status == "paused"
-                assert session.get(m.FeishuSyncJob, ids["feishu"]["sync_job"]).status == "paused"
-
-        # Feishu bridge claim-sync must yield None while globally paused
-        if ids["feishu"]:
-            rc = client.post("/api/feishu/bridge/claim-sync")
-            assert rc.status_code == 200
-            assert rc.json() == {"claimed": None}
+                # Local Feishu sync jobs must NOT be paused by global GPU pause
+                assert session.get(m.FeishuSyncJob, ids["feishu"]["sync_job"]).status == "analyzing"
 
         # Supreme resume-all (default: preserve failed/cancelled history, restore paused + exceptions)
         r2 = client.post("/api/system/tasks/resume-all", json={"include_failed": False})
         assert r2.status_code == 200
         d2 = r2.json()
         assert d2["paused"] is False
-        assert d2["total_affected"] >= (12 if ids["feishu"] else 7)
+        assert d2["total_affected"] >= (11 if ids["feishu"] else 7)
         assert is_globally_paused(settings) is False
 
         with app.state.session_factory() as session:
@@ -322,7 +317,7 @@ def test_global_pause_and_resume_all_states(tmp_path):
                 assert session.get(m.FeishuGenerationQueueItem, ids["feishu"]["item_running"]).status == "running"
                 assert session.get(m.FeishuGenerationQueueItem, ids["feishu"]["item_queued"]).status == "queued"
                 assert session.get(m.FeishuRepairItem, ids["feishu"]["rep_queued"]).status == "queued"
-                assert session.get(m.FeishuSyncJob, ids["feishu"]["sync_job"]).status == "queued"
+                assert session.get(m.FeishuSyncJob, ids["feishu"]["sync_job"]).status == "analyzing"
                 assert session.get(m.StudioRun, ids["feishu"]["run_ghost_cancelled"]).status == "paused"
 
         # Optional include_failed=True also revives failed StudioRuns while keeping cancelled untouched
