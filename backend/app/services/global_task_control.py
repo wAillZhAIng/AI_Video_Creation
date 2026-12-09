@@ -102,6 +102,21 @@ def is_globally_paused(settings) -> bool:
     return paused
 
 
+def release_global_pause_gate_only(settings, *, reason: str = "new_task_enqueued") -> bool:
+    """Lift only the master worker gate so newly enqueued tasks run immediately while previously paused tasks stay paused."""
+    if settings is None or not is_globally_paused(settings):
+        return False
+    state = _read_state(settings)
+    if not state.get("paused"):
+        return False
+    state["paused"] = False
+    state["reason"] = None
+    state["last_action"] = reason
+    # Intentionally preserve paused_snapshot so previously paused batches remain paused until explicit resume-all.
+    _write_state(settings, state)
+    return True
+
+
 def _feishu_models() -> dict[str, Any]:
     names = (
         "FeishuGenerationBatch",

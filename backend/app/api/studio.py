@@ -161,6 +161,8 @@ async def start(project_id: str, payload: PipelineStart, request: Request, sessi
             assert_voice_preparation(session, request.app.state.settings, project_id, payload.allow_cloud_costs, payload.allow_paid_fallback)
         create_pipeline(session, request.app.state.settings, project_id, payload)
         session.commit()
+        from app.services.global_task_control import release_global_pause_gate_only
+        release_global_pause_gate_only(request.app.state.settings, reason="studio_pipeline_started")
         return overview(session, project_id)
 
 

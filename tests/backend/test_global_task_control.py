@@ -328,3 +328,67 @@ def test_global_pause_and_resume_all_states(tmp_path):
             assert run_f.status == "queued"
             assert run_f.nodes_json[0]["status"] == "pending"
             assert session.get(m.StudioRun, ids["run_cancelled"]).status == "cancelled"
+
+
+def test_enqueue_new_feishu_batch_releases_gate_without_resuming_paused_batches(tmp_path):
+    app, settings = _make_app(tmp_path)
+    with TestClient(app) as client:
+        if not hasattr(m, "FeishuGenerationBatch"):
+            return
+        with app.state.session_factory() as session:
+            rec = m.FeishuSyncRecord(
+                feishu_app_token="app_new",
+                feishu_table_id="tbl_new",
+                feishu_record_id="rec_new",
+                product_name="NewProd",
+                task_name="NewProd",
+                scripts_json=[{"index": 1, "column": "脚本1", "text": "镜头1（0-3秒）\n- 画面内容：测试产品展示"}],
+            )
+            old_batch = m.FeishuGenerationBatch(status="running", total_items=1, completed_items=0, failed_items=0)
+            session.add_all([rec, old_batch])
+            session.flush()
+            old_item = m.FeishuGenerationQueueItem(
+                batch_id=old_batch.id,
+                sync_record_id=rec.id,
+                feishu_record_id="rec_new",
+                product_name="OldProd",
+                task_name="OldProd",
+                script_index=1,
+                script_column="脚本1",
+                script_text="old",
+                status="running",
+                order_index=1,
+            )
+            session.add(old_item)
+            session.commit()
+            rec_id, old_batch_id, old_item_id = rec.id, old_batch.id, old_item.id
+
+        # 1. Global pause freezes old batch
+        rp = client.post("/api/system/tasks/pause-all", json={})
+        assert rp.status_code == 200 and rp.json()["paused"] is True
+        assert is_globally_paused(settings) is True
+
+        # 2. Enqueueing a new Feishu generation batch lifts the global worker gate
+        #    while keeping the old paused batch paused!
+        rg = client.post(
+            "/api/feishu/generate",
+            json={
+                "selections": [{"sync_record_id": rec_id, "script_index": 1}],
+                "include_already_generated": True,
+                "refresh_from_feishu": False,
+            },
+        )
+        assert rg.status_code == 201
+        new_batch_id = rg.json()["id"]
+        assert is_globally_paused(settings) is False
+
+        with app.state.session_factory() as session:
+            assert session.get(m.FeishuGenerationBatch, old_batch_id).status == "paused"
+            assert session.get(m.FeishuGenerationQueueItem, old_item_id).status == "paused"
+            assert session.get(m.FeishuGenerationBatch, new_batch_id).status == "queued"
+
+        # 3. Later clicking resume-all still resumes the previously paused old batch!
+        rr = client.post("/api/system/tasks/resume-all", json={})
+        assert rr.status_code == 200
+        with app.state.session_factory() as session:
+            assert session.get(m.FeishuGenerationBatch, old_batch_id).status == "running"
