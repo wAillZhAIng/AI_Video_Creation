@@ -512,6 +512,14 @@ _PINK_ELEPHANT_DEFORM_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GLOBAL_SOFT_ELASTIC_DETOX_RE = re.compile(
+    r"(?:(?:写实)?物理形变|"
+    r"(?:材质|质地)?柔软高弹(?:[、，,]?(?:(?:捏压|按压)?可大幅(?:弯折|弯曲))?(?:并(?:自动|自然)?回弹)?)?|"
+    r"(?:捏压|按压)?可大幅(?:弯折|弯曲)(?:并(?:自动|自然)?回弹)?|"
+    r"(?:并)?(?:自动|自然)回弹|柔软)[，,、；;]?",
+    re.IGNORECASE,
+)
+
 
 def sanitize_product_name_for_rigid_shot(product_name: str) -> str:
     """Remove squishy/soft-toy lexical triggers from product names on non-deforming shots.
@@ -580,24 +588,20 @@ def is_intact_non_deforming_shot(
 
 
 def sanitize_non_deforming_shot_text(text: str) -> str:
-    """Remove pink-elephant deformation triggers & squishy tokens from non-deforming shot text."""
+    """Remove pink-elephant deformation triggers & squishy/elastic tokens from non-deforming shot text."""
     raw = str(text or "")
     if not raw:
         return ""
     cleaned = _STATIC_TRIGGER_LABEL_RE.sub("", raw)
     cleaned = _PINK_ELEPHANT_PRESSURE_RE.sub("", cleaned)
     cleaned = _PINK_ELEPHANT_DEFORM_RE.sub("轮廓挺括饱满、稳固清晰，", cleaned)
+    cleaned = _GLOBAL_SOFT_ELASTIC_DETOX_RE.sub("", cleaned)
     cleaned = _SQUISHY_NAME_TOKENS_RE.sub("", cleaned)
     cleaned = re.sub(r"([，,、；;])\s*[，,、；;]+", r"\1", cleaned)
     cleaned = re.sub(r"([：:])\s*[，,、；;]+", r"\1", cleaned)
     cleaned = re.sub(r"[，,、；;]+([。！？])", r"\1", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     return cleaned.strip()
-
-
-def strip_static_deformation_trigger_labels(text: str) -> str:
-    """Remove boilerplate `接触与形变：` / `动作轨迹：` labels and pink-elephant phrases on non-deforming shots."""
-    return sanitize_non_deforming_shot_text(text)
 
 
 def sanitize_context_for_rigid_shot(obj: Any) -> Any:

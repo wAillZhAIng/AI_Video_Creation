@@ -6,7 +6,6 @@ import { StoryboardPage } from "./pages/StoryboardPage";
 import { CharactersPage } from "./pages/CharactersPage";
 import { CharacterFactoryPage } from './pages/CharacterFactoryPage';
 import { ReviewPage } from "./pages/ReviewPage";
-import { PublishingPage } from "./pages/PublishingPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { FinalPage } from "./pages/FinalPage";
 import { AssemblyPage } from './pages/AssemblyPage';

@@ -216,6 +216,7 @@ def plan_long_video_shots(
                 "source_segment_index": seg_idx,
                 "sub_index": sub_idx,
                 "subdivided": was_subdivided,
+                "source_cut_strategy": "subdivided" if was_subdivided else "scene_boundary",
                 "raw_start_seconds": round(a, 3),
                 "raw_end_seconds": round(b, 3),
                 "trim_start_seconds": t_start,

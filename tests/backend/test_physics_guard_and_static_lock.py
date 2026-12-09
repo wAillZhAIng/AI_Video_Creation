@@ -119,10 +119,16 @@ def test_positive_prompt_detox_removes_squishy_and_pink_elephant_tokens():
         assert forbidden not in cleaned
     assert "光泽通透" in cleaned
 
-    # Project context sanitization removes `捏捏` from title/style
-    ctx = sanitize_context_for_rigid_shot({"title": "恐龙蛋捏捏22", "notes": ["慢回弹解压玩具"]})
+    # Project context sanitization removes `捏捏` and global soft/bend/deform cues from title/style
+    ctx = sanitize_context_for_rigid_shot({
+        "title": "恐龙蛋捏捏22",
+        "style": "高清晰度微距软胶质感，写实物理形变，材质柔软高弹可大幅弯折并自动回弹",
+        "notes": ["慢回弹解压玩具"],
+    })
     assert "捏捏" not in ctx["title"]
     assert "解压" not in ctx["notes"][0]
+    for bad in ("软胶", "物理形变", "柔软", "弯折", "回弹"):
+        assert bad not in ctx["style"]
 
     # Product definition line on both static and intact-handling shots is 100% positive & detoxed
     src = {"product_id": "prd_22", "product_name": "恐龙蛋捏捏22", "purpose": "front", "visible_state": {}}

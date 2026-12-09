@@ -93,33 +93,6 @@ async def fetch_comfy_boot_token(base_url: str, *, timeout: float = 4.0) -> str 
     return None
 
 
-def fetch_comfy_boot_token_sync(base_url: str, *, timeout: float = 3.0) -> str | None:
-    """Synchronous variant for startup/worker reconciliation."""
-    parsed = urlparse((base_url or "").strip())
-    host = (parsed.hostname or "").lower()
-    if host in {"127.0.0.1", "localhost", "::1"}:
-        local_token = _read_local_comfy_process_token()
-        if local_token:
-            return local_token
-    if not base_url:
-        return None
-    try:
-        with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
-            resp = client.get(f"{base_url.rstrip('/')}/system_stats")
-            if resp.status_code != 200:
-                return None
-            data = resp.json() if resp.content else {}
-            sys_info = data.get("system") if isinstance(data, dict) else {}
-            if isinstance(sys_info, dict):
-                pid = sys_info.get("pid") or sys_info.get("process_id")
-                started = sys_info.get("start_time") or sys_info.get("boot_time")
-                if pid or started:
-                    return f"remote:pid:{pid}:start:{started}"
-    except Exception:
-        return None
-    return None
-
-
 def has_comfy_restarted(recorded_token: str | None, current_token: str | None) -> bool:
     """Return True only when both boot tokens are valid and prove a process restart."""
     if not recorded_token or not current_token:
