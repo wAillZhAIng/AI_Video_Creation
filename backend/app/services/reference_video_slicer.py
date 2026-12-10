@@ -226,6 +226,121 @@ def plan_long_video_shots(
     return planned
 
 
+_ACTION_WINDOW_CACHE: dict[tuple[str, float, float], tuple[float, float]] = {}
+
+
+def select_best_single_action_window(
+    source_path: str | Path | None,
+    source_duration: float,
+    sha256: str = "",
+    *,
+    max_clip_seconds: float = 5.5,
+    min_clip_seconds: float = 2.2,
+    short_clip_passthrough_seconds: float = 8.0,
+) -> tuple[float, float]:
+    """Locate a clean, uninterrupted single-action segment inside a reference video."""
+    dur = float(source_duration or 0.0)
+    if not math.isfinite(dur) or dur <= 0.1:
+        return 0.0, 5.0
+    safe_cap = max(2.0, min(float(max_clip_seconds), 6.5))
+    if dur <= short_clip_passthrough_seconds or not source_path:
+        return 0.0, round(min(dur, 6.5), 3)
+
+    p = Path(source_path)
+    if not p.is_file():
+        return 0.0, round(min(dur, safe_cap), 3)
+
+    cache_key = (sha256 or str(p), round(dur, 3), round(safe_cap, 2))
+    if cache_key in _ACTION_WINDOW_CACHE:
+        return _ACTION_WINDOW_CACHE[cache_key]
+
+    try:
+        import cv2
+        import numpy as np
+
+        cap = cv2.VideoCapture(str(p))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+        if not math.isfinite(fps) or fps <= 1.0:
+            fps = 24.0
+        prev = None
+        diffs: list[tuple[float, float]] = []
+        idx = 0
+        while True:
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                break
+            small = cv2.resize(fr, (96, 170)).astype(np.float32)
+            if prev is not None:
+                mad = float(np.mean(np.abs(small - prev)))
+                diffs.append((idx / fps, mad))
+            prev = small
+            idx += 1
+        cap.release()
+
+        if len(diffs) < 12:
+            res = (0.0, round(min(dur, safe_cap), 3))
+            _ACTION_WINDOW_CACHE[cache_key] = res
+            return res
+
+        actual_dur = max(dur, diffs[-1][0]) if diffs else dur
+        arr = np.array([d[1] for d in diffs], dtype=np.float32)
+        med = float(np.median(arr))
+        cut_thresh = max(16.0, med * 3.2)
+
+        cut_times: list[float] = []
+        for i in range(1, len(diffs) - 1):
+            t, v = diffs[i]
+            if v >= cut_thresh and v >= diffs[i - 1][1] and v >= diffs[i + 1][1]:
+                if not cut_times or (t - cut_times[-1]) >= 0.45:
+                    cut_times.append(t)
+
+        bounds = [0.0, *cut_times, min(dur, actual_dur)]
+        segments: list[tuple[float, float, float]] = []
+        for s_t, e_t in zip(bounds[:-1], bounds[1:]):
+            seg_len = e_t - s_t
+            if seg_len < min_clip_seconds:
+                continue
+            inner_vals = [v for t, v in diffs if (s_t + 0.12) < t < (e_t - 0.12)]
+            motion = float(np.mean(inner_vals)) if inner_vals else med
+            segments.append((s_t, e_t, motion))
+
+        if not segments:
+            raw_pairs = [(a, b) for a, b in zip(bounds[:-1], bounds[1:]) if b - a >= 1.2]
+            if raw_pairs:
+                best_s, best_e = max(raw_pairs, key=lambda pair: pair[1] - pair[0])
+                res = (round(best_s, 3), round(min(dur, best_s + min(safe_cap, best_e - best_s)), 3))
+            else:
+                res = (0.0, round(min(dur, safe_cap), 3))
+            _ACTION_WINDOW_CACHE[cache_key] = res
+            return res
+
+        body_segments = [seg for seg in segments if seg[0] >= 1.2 and (seg[1] - seg[0]) >= 2.6]
+        pool = body_segments if body_segments else segments
+
+        def _score(seg: tuple[float, float, float]) -> float:
+            s_t, e_t, motion = seg
+            seg_len = e_t - s_t
+            motion_boost = 1.0 + min(motion / max(med, 1.0), 2.5) * 0.25
+            return min(seg_len, 8.5) * motion_boost
+
+        best_s, best_e, _ = max(pool, key=_score)
+        inset = 0.15 if (best_e - best_s) >= (min_clip_seconds + 0.4) else 0.05
+        trim_s = round(max(0.0, best_s + inset), 3)
+        max_e = max(trim_s + 1.5, best_e - inset)
+        trim_e = round(min(dur, max_e, trim_s + safe_cap), 3)
+        if trim_e - trim_s < 1.5:
+            trim_s = round(best_s, 3)
+            trim_e = round(min(dur, best_s + min(safe_cap, best_e - best_s)), 3)
+
+        res = (trim_s, trim_e)
+        if len(_ACTION_WINDOW_CACHE) > 256:
+            _ACTION_WINDOW_CACHE.clear()
+        _ACTION_WINDOW_CACHE[cache_key] = res
+        return res
+    except Exception:
+        return 0.0, round(min(dur, safe_cap), 3)
+
+
 def _safe_clamp(
     start: float,
     end: float,

@@ -320,12 +320,14 @@ def create_pipeline(session, settings, project_id, options, *, prior_quality=Non
 
     explicit_shot_ranges = []
     explicit_shot_states = []
+    single_action_flags = []
     for shot in shots:
         _, _, _, prod, _ = production_context(session, shot)
         tr = prod.get('source_time_range')
         explicit_shot_ranges.append(tr if isinstance(tr, (list, tuple)) and len(tr) == 2 else None)
         ps = prod.get('product_state')
         explicit_shot_states.append(ps if isinstance(ps, dict) else None)
+        single_action_flags.append(bool(prod.get('single_action_reference') or prod.get('action_reference_enabled')))
     shot_continuity_states = infer_sequence_product_states(
         shots,
         time_ranges=explicit_shot_ranges,
@@ -346,7 +348,12 @@ def create_pipeline(session, settings, project_id, options, *, prior_quality=Non
         carryover_from_shot_id = None
         if auto_carryover_enabled and cur_group and not cur_is_static and shot_idx > 0:
             prev_state = shot_continuity_states[shot_idx - 1]
-            if _norm_group(prev_state.get('continuity_group')) == cur_group:
+            blocked_by_action_isolation = bool(
+                cur_group.startswith('auto_cont_')
+                and single_action_flags[shot_idx - 1]
+                and not single_action_flags[shot_idx]
+            )
+            if not blocked_by_action_isolation and _norm_group(prev_state.get('continuity_group')) == cur_group:
                 prev_shot_id = shots[shot_idx - 1].id
                 video_dep = 'video:' + prev_shot_id
                 if video_dep not in video_dependencies:
@@ -1433,6 +1440,7 @@ def _resolve_carryover_source_shot_id(session, run, shot, entry=None) -> str | N
 
     explicit_ranges = []
     explicit_states = []
+    single_action_flags = []
     for s in ordered_shots:
         d_row = session.scalar(select(m.ShotDetail).where(m.ShotDetail.shot_id == s.id))
         prod = ((d_row.source_json or {}).get('production') or {}) if d_row else {}
@@ -1440,6 +1448,7 @@ def _resolve_carryover_source_shot_id(session, run, shot, entry=None) -> str | N
         explicit_ranges.append(tr if isinstance(tr, (list, tuple)) and len(tr) == 2 else None)
         ps = prod.get('product_state')
         explicit_states.append(ps if isinstance(ps, dict) else None)
+        single_action_flags.append(bool(prod.get('single_action_reference') or prod.get('action_reference_enabled')))
     seq_states = infer_sequence_product_states(
         ordered_shots,
         time_ranges=explicit_ranges,
@@ -1448,6 +1457,8 @@ def _resolve_carryover_source_shot_id(session, run, shot, entry=None) -> str | N
     cur_group = normalize_continuity_group(seq_states[idx].get('continuity_group'))
     prev_group = normalize_continuity_group(seq_states[idx - 1].get('continuity_group'))
     if cur_group and prev_group == cur_group:
+        if cur_group.startswith('auto_cont_') and single_action_flags[idx - 1] and not single_action_flags[idx]:
+            return None
         return shot_ids[idx - 1]
     return None
 

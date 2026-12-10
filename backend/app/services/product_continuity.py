@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 VALID_PRODUCT_STATES = frozenset({
@@ -106,6 +107,114 @@ _SINGLE_IMAGE_HINT_RE = re.compile(
     r"(?:单品|单个|特写|细节|材质|纹理|本体|裸品|正面|侧面|背面|front|side|back|detail|macro|single|close)",
     re.IGNORECASE,
 )
+
+_IMAGE_TRAITS_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
+
+
+def inspect_product_image_visual_traits(image_path: str | Path | None) -> dict[str, Any]:
+    """Deterministically classify studio catalog photos vs hand-action video screenshots & box infographics.
+
+    Fast (<10ms on thumbnails/photos), zero-LLM, cached by `(path, mtime_ns)`.
+    Used to prevent:
+    1. Video-frame screenshots (hands + plastic bag + crushed product) from polluting
+       intact/unboxing shots or double-locking `<Video 1>` backgrounds.
+    2. Outer dimension-annotated packaging box graphics (`7cm x 10cm`) from being selected
+       as the sole `<Picture 1>` anchor on bare deformed shots.
+    """
+    default = {
+        "analyzed": False,
+        "is_clean_studio": False,
+        "is_hand_or_video_screenshot": False,
+        "has_outer_box_or_annotations": False,
+    }
+    if not image_path:
+        return default
+    p = Path(image_path)
+    try:
+        st = p.stat()
+    except OSError:
+        return default
+    cache_key = (str(p), int(st.st_mtime_ns))
+    cached = _IMAGE_TRAITS_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(p) as pil_im:
+            rgb = pil_im.convert("RGB")
+            w, h = rgb.size
+            if w < 16 or h < 16:
+                return default
+            ar = h / float(w)
+            small = np.asarray(rgb.resize((240, 240), Image.Resampling.BILINEAR), dtype=np.uint8)
+
+        # Compute HSV-equivalent channels in pure NumPy (no cv2 Chinese-path issues on Windows)
+        r = small[:, :, 0].astype(np.float32)
+        g = small[:, :, 1].astype(np.float32)
+        b = small[:, :, 2].astype(np.float32)
+        cmax = np.maximum(np.maximum(r, g), b)
+        cmin = np.minimum(np.minimum(r, g), b)
+        delta = cmax - cmin
+        sat = np.where(cmax > 0, (delta / np.maximum(cmax, 1.0)) * 255.0, 0.0)
+        val = cmax
+
+        # Hue in [0, 180) matching OpenCV convention
+        hue = np.zeros_like(cmax)
+        nz = delta > 1e-3
+        r_max = nz & (cmax == r)
+        g_max = nz & (cmax == g)
+        b_max = nz & (cmax == b)
+        hue[r_max] = (30.0 * ((g[r_max] - b[r_max]) / delta[r_max])) % 180.0
+        hue[g_max] = 30.0 * (((b[g_max] - r[g_max]) / delta[g_max]) + 2.0)
+        hue[b_max] = 30.0 * (((r[b_max] - g[b_max]) / delta[b_max]) + 4.0)
+
+        # 1. Outer 6% border whiteness / uniformity
+        b_px = 14
+        border_mask = np.zeros((240, 240), dtype=bool)
+        border_mask[:b_px, :] = True
+        border_mask[-b_px:, :] = True
+        border_mask[:, :b_px] = True
+        border_mask[:, -b_px:] = True
+        white_border_ratio = float(np.mean((val[border_mask] >= 228.0) & (sat[border_mask] <= 32.0)))
+
+        # 2. Warm skin-tone fraction across frame (H in [4, 22], S in [35, 190], V >= 70)
+        skin_mask = (hue >= 4.0) & (hue <= 22.0) & (sat >= 35.0) & (sat <= 190.0) & (val >= 70.0)
+        skin_ratio = float(np.mean(skin_mask))
+
+        # 3. Dark thin dimension lines / text annotations in outer 22% ring on white studio photos
+        m_px = 52
+        outer_mask = np.zeros((240, 240), dtype=bool)
+        outer_mask[:m_px, :] = True
+        outer_mask[-m_px:, :] = True
+        outer_mask[:, :m_px] = True
+        outer_mask[:, -m_px:] = True
+        dark_outer_ratio = float(np.mean((val[outer_mask] < 105.0) & (sat[outer_mask] < 60.0)))
+
+        is_clean_studio = bool(white_border_ratio >= 0.60 and skin_ratio < 0.14)
+        is_hand_or_video_screenshot = bool(
+            white_border_ratio < 0.35 and (skin_ratio >= 0.16 or ar >= 1.45)
+        )
+        has_outer_box_or_annotations = bool(is_clean_studio and dark_outer_ratio >= 0.0025)
+
+        traits = {
+            "analyzed": True,
+            "is_clean_studio": is_clean_studio,
+            "is_hand_or_video_screenshot": is_hand_or_video_screenshot,
+            "has_outer_box_or_annotations": has_outer_box_or_annotations,
+            "white_border_ratio": round(white_border_ratio, 3),
+            "skin_ratio": round(skin_ratio, 3),
+            "dark_outer_ratio": round(dark_outer_ratio, 4),
+            "aspect_ratio": round(ar, 3),
+        }
+        if len(_IMAGE_TRAITS_CACHE) > 512:
+            _IMAGE_TRAITS_CACHE.clear()
+        _IMAGE_TRAITS_CACHE[cache_key] = traits
+        return dict(traits)
+    except Exception:
+        return default
 
 
 _NO_CONTINUITY_GROUP_VALUES = frozenset({
@@ -427,12 +536,13 @@ def select_product_images_for_shot(
     decoupled = should_decouple_product_shape(state)
     already_deformed = state.get("state_before") in DEFORMED_STATES
 
-    ranked: list[tuple[int, int, str, str]] = []
+    ranked: list[tuple[int, int, int, str, dict[str, Any], str]] = []
     for pos, img in enumerate(images):
         img_id = str(img.get("id") or "")
         if not img_id:
             continue
         role = _classify_product_image_role(img)
+        traits = inspect_product_image_visual_traits(img.get("absolute_path") or img.get("thumbnail_path"))
         order = int(img.get("order") if img.get("order") is not None else pos)
         if packaging_stage in {"sealed", "unboxing"}:
             priority_map = {"packaging": 0, "group": 1, "generic": 2, "single": 3}
@@ -442,18 +552,30 @@ def select_product_images_for_shot(
             priority_map = {"single": 0, "generic": 1, "group": 2, "packaging": 3}
         else:
             priority_map = {"generic": 0, "single": 1, "packaging": 2, "group": 3}
-        ranked.append((priority_map.get(role, 2), order, role, img_id))
+
+        # Visual penalty so bare shots prefer clean unannotated product photos over dimension-annotated boxes
+        visual_penalty = 0
+        if traits.get("analyzed"):
+            if traits.get("is_hand_or_video_screenshot"):
+                visual_penalty += 20
+            elif packaging_stage == "bare" and traits.get("has_outer_box_or_annotations"):
+                visual_penalty += 5
+        ranked.append((priority_map.get(role, 2), visual_penalty, order, role, traits, img_id))
 
     if not ranked:
         return []
-    ranked.sort(key=lambda t: (t[0], t[1]))
+    ranked.sort(key=lambda t: (t[0] + t[1], t[2]))
+
+    # Filter out hand-action / video-frame screenshots whenever clean product photos exist
+    no_screenshots = [item for item in ranked if not item[4].get("is_hand_or_video_screenshot")]
+    base_pool = no_screenshots if no_screenshots else ranked
 
     # Filter out pure packaging images on bare/deformed shots when non-packaging images exist
-    non_pkg = [item for item in ranked if item[2] != "packaging"]
+    non_pkg = [item for item in base_pool if item[3] != "packaging"]
     if packaging_stage == "bare" and non_pkg:
         pool = non_pkg
     else:
-        pool = ranked
+        pool = base_pool
 
     cap = max(1, int(max_images))
     if decoupled:
@@ -461,7 +583,7 @@ def select_product_images_for_shot(
         # initial intact->deforming shots keep up to 2 anchors.
         cap = min(cap, 1 if already_deformed else 2)
 
-    return [item[3] for item in pool[:cap]]
+    return [item[5] for item in pool[:cap]]
 
 
 _NO_HAND_CLAUSE_RE = re.compile(r"(?:无手部(?:入画|接触)?|无人手(?:入画|接触)?|没有手部|no\s+hands?)", re.IGNORECASE)
@@ -623,6 +745,8 @@ def build_product_definition_line(
     has_frame0_anchor: bool = False,
     static_shot: bool = False,
     intact_non_deforming: bool = False,
+    has_video_reference: bool = True,
+    action_only_video: bool = False,
 ) -> str:
     """Build `<Picture i>` definition wording, decoupling identity from shape when deforming."""
     product_id = str(source.get("product_id") or "")
@@ -634,12 +758,27 @@ def build_product_definition_line(
         before = str((shot_state or {}).get("state_before") or "deforming")
         after = str((shot_state or {}).get("state_after") or "deformed")
         anchor_clause = " and the anchored frame-0 guide" if has_frame0_anchor else ""
+        if action_only_video and has_video_reference:
+            motion_guide = (
+                f"follow <Video 1>{anchor_clause} ONLY for hand-compression mechanics and physical deformation timing, "
+                f"while strictly preserving this product's true color stripes/palette and material finish from <Picture {picture_index}> "
+                f"(never copy <Video 1>'s background, plastic sheet, or reference object colors)"
+            )
+        elif has_video_reference:
+            motion_guide = (
+                f"follow <Video 1>{anchor_clause} and the shot action "
+                f"for its current squished/deformed silhouette, creases, and physical trajectory"
+            )
+        else:
+            motion_guide = (
+                f"follow the written shot action{anchor_clause} "
+                f"for its current squished/deformed silhouette, creases, and physical state"
+            )
         return (
             f"<Picture {picture_index}> defines ONLY the material and visual identity "
             f"(color palette, surface texture, finish, and material feel) of product {product_id} ({product_name}), "
             f"purpose {purpose}. The product is in an active or continuing deformed state ({before} -> {after}). "
-            f"DO NOT restore its intact, upright, or factory-new shape; follow <Video 1>{anchor_clause} and the shot action "
-            f"for its current squished/deformed silhouette, creases, and physical trajectory. "
+            f"DO NOT restore its intact, upright, or factory-new shape; {motion_guide}. "
             f"Do not copy incidental background people or hands, add unsupported accessories, "
             f"or transfer its appearance to another product. Declared visibility: {visible_json}"
         )

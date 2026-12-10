@@ -78,10 +78,16 @@ def reference_prompt_constraints(
     refs = public_references(references)
     if not refs:
         return ''
+    action_only = all(r.get('reference_role') == 'action' for r in refs)
     lines = ['Native reference binding (do not treat this as a file-path instruction):']
+    pictures = ', '.join(f'<Picture {number}>' for number in range(1, picture_count + 1)) if picture_count else ''
     if picture_count:
-        pictures = ', '.join(f'<Picture {number}>' for number in range(1, picture_count + 1))
-        if deformed_state:
+        if deformed_state and action_only:
+            lines.append(
+                f'{pictures} define the mandatory color palette, stripe/pattern layout, surface texture, and material identity of the requested product. '
+                'Do not restore its intact factory shape; follow <Video 1> ONLY for compression/cracking motion mechanics while rendering the product\'s true colors and surface material strictly from the product photos (do not replace it with a product or background from <Video 1>).'
+            )
+        elif deformed_state:
             lines.append(
                 f'{pictures} define ONLY the color palette, surface texture, and material identity of the requested product. '
                 'Do not restore its intact factory shape; follow <Video 1> for its current deformed geometry and do not replace it with a product from the reference video.'
@@ -99,10 +105,17 @@ def reference_prompt_constraints(
     for number, ref in enumerate(refs, start=1):
         role = ref.get('reference_role', 'combined')
         role_text = _ROLE_TEXT.get(role, _ROLE_TEXT['combined'])
-        lines.append(
-            f'Use <Video {number}> as a native reference for {role_text}. '
-            'Follow it only within the user script; do not copy its unrelated people, products, logos, text or audio.'
-        )
+        if role == 'action':
+            lines.append(
+                f'Use <Video {number}> strictly for {role_text}. '
+                f'STRICT SCENE & OBJECT ISOLATION: NEVER copy <Video {number}>\'s background, tabletop, plastic wrap/mat, lighting, camera exposure, or reference toy colors. '
+                f'Render the environment, tabletop surface, lighting, and hands strictly as written in [Shot 1], and keep product colors/patterns faithful to {pictures or "the supplied product photos"}.'
+            )
+        else:
+            lines.append(
+                f'Use <Video {number}> as a native reference for {role_text}. '
+                'Follow it only within the user script; do not copy its unrelated people, products, logos, text or audio.'
+            )
         if ref.get('include_audio'):
             lines.append(
                 f'<Video {number}> audio is explicitly supplied as a reference input; use it only as timing/ambience guidance, '

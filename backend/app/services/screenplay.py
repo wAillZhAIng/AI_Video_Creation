@@ -199,6 +199,7 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         normalize_continuity_group,
         sanitize_context_for_rigid_shot,
         sanitize_non_deforming_shot_text,
+        select_product_images_for_shot,
         should_decouple_product_shape,
     )
     raw_product_state = production.get('product_state')
@@ -213,6 +214,25 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
     has_single_action_ref = bool(
         production.get('action_reference_enabled') or production.get('single_action_reference')
     )
+    has_any_video_ref = bool(
+        has_single_action_ref
+        or production.get('motion_references')
+        or production.get('reference_video_overrides')
+    )
+    if product_references and not all(
+        bool((r.get('visible_state') or {}).get('reference_selection_confirmed'))
+        for r in product_references
+    ):
+        ordered_ids = select_product_images_for_shot(
+            product_references,
+            shot_state=shot_product_state,
+            visual_prompt=shot.visual_prompt or '',
+            action=shot.action or '',
+            max_images=max(1, len(product_references)),
+        )
+        if ordered_ids:
+            by_id = {str(r['id']): r for r in product_references}
+            product_references = [by_id[iid] for iid in ordered_ids if iid in by_id]
     static_product_shot = bool(
         product_only
         and not decouple_shape
@@ -236,6 +256,8 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
                 shot_state=shot_product_state,
                 static_shot=static_product_shot,
                 intact_non_deforming=intact_non_deforming_shot,
+                has_video_reference=has_any_video_ref,
+                action_only_video=has_single_action_ref,
             )
         )
         if decouple_shape:

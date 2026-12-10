@@ -263,3 +263,147 @@ def test_layer4_opencv_physics_gate_catches_mid_shot_squash_and_passes_rigid_han
     assert res_bad["checked"] is True
     assert res_bad["passed"] is False
     assert res_bad["violation"] == "spontaneous_intact_deformation"
+
+
+def test_visual_product_image_filter_drops_hand_screenshots_and_deprioritizes_annotated_box_on_bare_shots(tmp_path: Path):
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from app.services.product_continuity import (
+        inspect_product_image_visual_traits,
+        select_product_images_for_shot,
+    )
+
+    # 1. Studio white-bg box graphic with outer dark dimension lines ("7cm x 10cm")
+    box_im = Image.new("RGB", (320, 320), (255, 255, 255))
+    d1 = ImageDraw.Draw(box_im)
+    d1.rectangle((80, 90, 240, 230), fill=(245, 190, 210))
+    d1.line((28, 85, 28, 235), fill=(15, 15, 15), width=4)
+    d1.line((75, 278, 245, 278), fill=(15, 15, 15), width=4)
+    d1.rectangle((18, 150, 44, 174), fill=(20, 20, 20))
+    box_path = tmp_path / "img1_box_annotated.png"
+    box_im.save(box_path)
+
+    # 2. Clean unannotated studio white-bg bare capsule photo
+    bare_im = Image.new("RGB", (320, 320), (255, 255, 255))
+    d2 = ImageDraw.Draw(bare_im)
+    d2.ellipse((100, 70, 220, 250), fill=(250, 175, 205))
+    bare_path = tmp_path / "img2_bare_clean.png"
+    bare_im.save(bare_path)
+
+    # 3. 9:16 cluttered plastic-bag video screenshot with warm skin-tone hands
+    shot_arr = np.full((480, 270, 3), (125, 118, 102), dtype=np.uint8)
+    shot_arr[110:420, 30:180] = (208, 148, 122)  # RGB warm skin tone
+    shot_path = tmp_path / "img3_video_screenshot.png"
+    Image.fromarray(shot_arr, mode="RGB").save(shot_path)
+
+    t_box = inspect_product_image_visual_traits(box_path)
+    t_bare = inspect_product_image_visual_traits(bare_path)
+    t_shot = inspect_product_image_visual_traits(shot_path)
+    assert t_box["is_clean_studio"] is True and t_box["has_outer_box_or_annotations"] is True
+    assert t_bare["is_clean_studio"] is True and t_bare["has_outer_box_or_annotations"] is False
+    assert t_shot["is_hand_or_video_screenshot"] is True
+
+    # Simulate Feishu generic labels (`front` + `detail` + `detail`) without explicit `"packaging"` tag
+    pool = [
+        {"id": "img_box", "purpose": "front", "notes": "飞书参考图 #1", "order": 1, "absolute_path": str(box_path)},
+        {"id": "img_bare", "purpose": "detail", "notes": "飞书参考图 #2", "order": 2, "absolute_path": str(bare_path)},
+        {"id": "img_shot", "purpose": "detail", "notes": "飞书参考图 #3", "order": 3, "absolute_path": str(shot_path)},
+    ]
+
+    # Unboxing/sealed shot: drops the hand-squeezed video screenshot so unopened boxes don't render pre-cracked!
+    unbox_chosen = select_product_images_for_shot(
+        pool,
+        shot_state={"state_before": "unboxing", "state_after": "unboxing", "shape_restoration_allowed": True, "packaging_stage": "unboxing"},
+    )
+    assert "img_shot" not in unbox_chosen
+    assert set(unbox_chosen) == {"img_box", "img_bare"}
+
+    # Bare continuing-deformed shot (cap=1): picks clean bare product photo (`img_bare`) over annotated box (`img_box`)!
+    deformed_chosen = select_product_images_for_shot(
+        pool,
+        shot_state={"state_before": "deformed", "state_after": "deformed", "shape_restoration_allowed": False, "packaging_stage": "bare"},
+    )
+    assert deformed_chosen == ["img_bare"]
+
+
+def test_action_only_video_isolation_constraints_and_no_dangling_video1_tag():
+    from app.services.native_reference_video import reference_prompt_constraints
+
+    action_constraints = reference_prompt_constraints(
+        [{"video_id": "rv_1", "reference_role": "action"}],
+        picture_count=2,
+        deformed_state=True,
+    )
+    assert "STRICT SCENE & OBJECT ISOLATION" in action_constraints
+    assert "NEVER copy <Video 1>'s background" in action_constraints
+    assert "<Picture 1>, <Picture 2>" in action_constraints
+
+    # Deformed shot WITHOUT any bound `<Video 1>` must NOT emit a dangling `<Video 1>` reference
+    src = {"product_id": "prd_33", "product_name": "棉花糖脆皮捏捏33", "purpose": "detail", "visible_state": {}}
+    no_vid_line = build_product_definition_line(
+        1,
+        src,
+        shot_state={"state_before": "deformed", "state_after": "deformed", "shape_restoration_allowed": False},
+        has_video_reference=False,
+    )
+    assert "<Video 1>" not in no_vid_line
+    assert "follow the written shot action" in no_vid_line
+
+    # Deformed shot WITH action-only `<Video 1>` explicitly isolates motion from background/object colors
+    action_vid_line = build_product_definition_line(
+        1,
+        src,
+        shot_state={"state_before": "intact", "state_after": "deformed", "shape_restoration_allowed": False},
+        has_video_reference=True,
+        action_only_video=True,
+    )
+    assert "never copy <Video 1>'s background" in action_vid_line
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
+def test_select_best_single_action_window_skips_intro_jump_cuts_and_picks_unbroken_body_take(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+    from app.services.reference_video_slicer import select_best_single_action_window
+
+    # Short <= 8.0s single-action clip passes through directly
+    assert select_best_single_action_window(None, 5.2) == (0.0, 5.2)
+
+    # Multi-shot 14.0s video:
+    # 0.0-1.5s: flash red intro
+    # 1.5-3.4s: static blue box
+    # 3.4-5.0s: static green hold
+    # 5.0-12.4s: unbroken 7.4s continuous active motion segment (target!)
+    # 12.4-14.0s: dark end card
+    fps = 20
+    w, h = 160, 284
+    raw_avi = tmp_path / "multishot.avi"
+    mp4 = tmp_path / "multishot.mp4"
+    writer = cv2.VideoWriter(str(raw_avi), cv2.VideoWriter_fourcc(*"MJPG"), float(fps), (w, h))
+    for i in range(14 * fps):
+        t = i / float(fps)
+        if t < 1.5:
+            fr = np.full((h, w, 3), (30, 30, 220), dtype=np.uint8)
+        elif t < 3.4:
+            fr = np.full((h, w, 3), (210, 80, 30), dtype=np.uint8)
+        elif t < 5.0:
+            fr = np.full((h, w, 3), (40, 190, 50), dtype=np.uint8)
+        elif t < 12.4:
+            fr = np.full((h, w, 3), (225, 225, 225), dtype=np.uint8)
+            shift = int(25 * np.sin((t - 5.0) * 4.0))
+            cv2.circle(fr, (w // 2 + shift, h // 2), 42, (200, 120, 40), -1)
+        else:
+            fr = np.full((h, w, 3), (25, 25, 25), dtype=np.uint8)
+        writer.write(fr)
+    writer.release()
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(raw_avi), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4)],
+        check=True, capture_output=True, timeout=30,
+    )
+    raw_avi.unlink(missing_ok=True)
+
+    trim_s, trim_e = select_best_single_action_window(mp4, 14.0, sha256="test_multishot_sha", max_clip_seconds=5.5)
+    assert 5.05 <= trim_s <= 5.5
+    assert 10.0 <= trim_e <= 12.3
+    assert 4.5 <= (trim_e - trim_s) <= 5.55
+
