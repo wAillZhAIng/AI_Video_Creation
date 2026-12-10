@@ -237,6 +237,7 @@ async def poll_job(settings, session_factory, job_id):
             raw_checks=await asyncio.to_thread(inspect_media,raw_dest,settings) if is_cloud_video else None
             raw_decoded=bool(raw_checks and any(c['check_type']=='media_decode' and c['status']=='passed' for c in raw_checks))
             static_lock_receipt=None
+            audio_bgm_guard_receipt=None
             if is_cloud_video and not raw_decoded:
                 mixing=None;checks=raw_checks
             else:
@@ -286,6 +287,49 @@ async def poll_job(settings, session_factory, job_id):
                             json.dumps(static_lock_receipt, ensure_ascii=False, indent=2),
                             encoding='utf-8',
                         )
+                if not is_cloud_video and job.provider == 'comfyui_h3' and not settings.h3_demo_mode:
+                    from app.models import ScriptRevision
+                    from app.services.audio_bgm_guard import (
+                        replace_with_clean_room_tone,
+                        suppress_shot_bgm_keep_foley,
+                    )
+                    has_shot_dialogue = bool(snap_j.get('dialogues'))
+                    has_explicit_music_event = any(
+                        isinstance(ev, dict) and ev.get('kind') == 'music' for ev in audio_events
+                    )
+                    script_rev_id = (snap_j.get('scene') or {}).get('script_revision_id')
+                    script_rev = session.get(ScriptRevision, script_rev_id) if script_rev_id else None
+                    script_parsed = (script_rev.parsed_json or {}) if script_rev else {}
+                    eff_audio_mode = str(script_parsed.get('effective_audio_mode') or '')
+                    has_music_directives = bool(script_parsed.get('music_directives'))
+                    if (
+                        not has_shot_dialogue
+                        and not has_explicit_music_event
+                        and not has_music_directives
+                        and eff_audio_mode not in {'auto', 'mute'}
+                    ):
+                        if is_static_snap and not has_motion_ref:
+                            audio_bgm_guard_receipt = await asyncio.to_thread(
+                                replace_with_clean_room_tone,
+                                dest,
+                                ffmpeg_path=settings.ffmpeg_path,
+                                ffprobe_path=settings.ffprobe_path,
+                                work_dir=logdir,
+                            )
+                        else:
+                            audio_bgm_guard_receipt = await asyncio.to_thread(
+                                suppress_shot_bgm_keep_foley,
+                                dest,
+                                ffmpeg_path=settings.ffmpeg_path,
+                                ffprobe_path=settings.ffprobe_path,
+                                work_dir=logdir,
+                            )
+                        if audio_bgm_guard_receipt:
+                            data = dest.read_bytes()
+                            (logdir / 'audio_bgm_guard.json').write_text(
+                                json.dumps(audio_bgm_guard_receipt, ensure_ascii=False, indent=2),
+                                encoding='utf-8',
+                            )
                 checks = await asyncio.to_thread(inspect_media, dest, settings)
             from app.services.cinematic_quality import inspect_generated
             checks.extend(inspect_generated(job,checks))
@@ -336,6 +380,7 @@ async def poll_job(settings, session_factory, job_id):
                                  'actual_reference_uploads':job.parameters_json.get('actual_reference_uploads',[]),
                                  'actual_workflow_sha256':job.parameters_json.get('actual_workflow_sha256'),
                                  **({'static_shot_lock': static_lock_receipt} if static_lock_receipt else {}),
+                                 **({'audio_bgm_guard': audio_bgm_guard_receipt} if audio_bgm_guard_receipt else {}),
                                  **({'workflow_receipt': _direct_h3_workflow_receipt(job, result)} if job.provider == 'comfyui_h3' else {})}
             if snapshot:
                 service=session.get(AIService,snapshot['service_id'])
