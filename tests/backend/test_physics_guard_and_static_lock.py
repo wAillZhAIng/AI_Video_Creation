@@ -407,3 +407,53 @@ def test_select_best_single_action_window_skips_intro_jump_cuts_and_picks_unbrok
     assert 10.0 <= trim_e <= 12.3
     assert 4.5 <= (trim_e - trim_s) <= 5.55
 
+
+def test_non_deforming_shot_strips_global_cracking_and_inner_core_spoilers_while_preserving_transparent_embeds():
+    # 1. Exact marsh33 Script 1 Shot 2 (unboxing) with conditional cracking + inner core spoiler in 全局一致设定
+    marsh33_s1_unbox = (
+        "画面内容：双手平稳拨开透明盒顶部卡扣并将翻盖掀开，露出盒内4枚并排竖立的粉黄蓝斜纹胶囊。\n"
+        "全局一致设定：产品外观锚点：透明圆角矩形塑料翻盖卡扣盒（10×7×3.5cm），下方印有彩色英文“CRACKLE FLUFF”；"
+        "盒内竖直并排装有4枚圆头圆柱胶囊状捏捏（单枚6.5×2.5×2.5cm），表面呈磨砂半透明质感，"
+        "透出粉红、浅黄、天蓝三色斜向螺旋渐变条纹；挤压时外层半透明乳白色薄脆壳会裂开成片状，露出内部柔软粉黄蓝三色内芯"
+    )
+    assert is_intact_non_deforming_shot(
+        marsh33_s1_unbox,
+        "掀开翻盖展示盒内产品",
+        shot_state={"state_before": "unboxing", "state_after": "unboxing"},
+    ) is True
+    c1 = sanitize_non_deforming_shot_text(marsh33_s1_unbox)
+    for forbidden in ("挤压时", "薄脆", "裂开", "片状", "露出内部", "内芯", "捏捏", "柔软"):
+        assert forbidden not in c1, f"forbidden token {forbidden!r} leaked into {c1!r}"
+    assert "CRACKLE FLUFF" in c1
+    assert "粉红、浅黄、天蓝三色斜向螺旋渐变条纹" in c1
+    assert not c1.endswith(("；", ";", "，", ","))
+
+    # 2. Marsh33 Script 2 & Marsh22 unconditional brittle-shell + soft-core spoilers in 全局一致设定
+    marsh33_s2_global = (
+        "内含4枚粉红、浅黄、天蓝斜向螺旋条纹胶囊捏捏（单枚6.5×2.5×2.5cm），"
+        "外层为半透明乳白色磨砂薄脆壳，内部为柔软可塑的粉黄蓝三色软芯。"
+    )
+    c2 = sanitize_non_deforming_shot_text(marsh33_s2_global)
+    for forbidden in ("薄脆", "软芯", "可塑", "柔软", "捏捏"):
+        assert forbidden not in c2, f"forbidden token {forbidden!r} leaked into {c2!r}"
+    assert "半透明乳白色磨砂外壳" in c2
+
+    marsh22_s2_global = "盒内并列4支粉红、鹅黄、天蓝斜纹胶囊捏捏，哑光薄脆外壳内包黄、粉、蓝三色蓬松绵密内芯。"
+    c3 = sanitize_non_deforming_shot_text(marsh22_s2_global)
+    for forbidden in ("薄脆", "内包", "内芯", "捏捏"):
+        assert forbidden not in c3
+    assert "哑光外壳" in c3
+
+    # 3. Transparent resin embeds (rose bar bubbles + flowers) MUST be preserved while elastic deform clause is stripped
+    rose_bar_global = (
+        "约14×3×3厘米长方体晶莹透明高弹软胶长条（内部可见少量细小自然气泡，纵向密封嵌入3朵浅紫色立体仿真玫瑰花与翠绿色叶片）；"
+        "材质如水晶冰块般透亮柔韧、捏压可大幅凹陷弯曲并自然回弹复原，无任何外包装盒或袋。"
+    )
+    c4 = sanitize_non_deforming_shot_text(rose_bar_global)
+    assert "内部可见少量细小自然气泡" in c4
+    assert "3朵浅紫色立体仿真玫瑰花与翠绿色叶片" in c4
+    assert "无任何外包装盒或袋" in c4
+    for forbidden in ("高弹", "软胶", "捏压", "凹陷", "弯曲", "回弹"):
+        assert forbidden not in c4, f"forbidden token {forbidden!r} leaked into {c4!r}"
+
+

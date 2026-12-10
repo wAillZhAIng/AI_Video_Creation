@@ -636,11 +636,41 @@ _PINK_ELEPHANT_DEFORM_RE = re.compile(
 
 _GLOBAL_SOFT_ELASTIC_DETOX_RE = re.compile(
     r"(?:(?:写实)?物理形变|"
-    r"(?:材质|质地)?柔软高弹(?:[、，,]?(?:(?:捏压|按压)?可大幅(?:弯折|弯曲))?(?:并(?:自动|自然)?回弹)?)?|"
-    r"(?:捏压|按压)?可大幅(?:弯折|弯曲)(?:并(?:自动|自然)?回弹)?|"
-    r"(?:并)?(?:自动|自然)回弹|柔软)[，,、；;]?",
+    r"(?:材质|质地)?(?:柔软|柔韧)(?:高弹|柔弹|Q弹|富有弹性|有弹性|弹性佳|可塑)?(?:[、，,]\s*(?:大幅)?(?:捏压|按压|挤压|揉捏|捏弯|拉伸|拉扯)?(?:后|时)?可[^，,。；;\n|｜]*)?|"
+    r"(?:[、]\s*)?(?:大幅)?(?:捏压|按压|挤压|揉捏|捏弯|拉伸|拉扯)(?:后|时)?可[^，,。；;\n|｜]*|"
+    r"(?:高弹|柔弹|Q弹|富有弹性|有弹性|弹性佳|柔软|柔韧|可塑)|"
+    r"可大幅(?:弯折|弯曲|凹陷)+(?:并(?:自动|自然|弹性)?回弹(?:复原)?)?|"
+    r"(?:并)?(?:自动|自然|弹性)回弹(?:复原)?)",
     re.IGNORECASE,
 )
+
+# Conditional post-squeeze cracking/bursting/deformation clauses leaked from `全局一致设定 -> 产品外观锚点`
+# e.g. "；挤压时外层半透明乳白色薄脆壳会裂开成片状，露出内部柔软粉黄蓝三色内芯"
+_CONDITIONAL_CRACK_OR_DEFORM_CLAUSE_RE = re.compile(
+    r"(?:[；;，,、]\s*)?"
+    r"(?:当\s*)?(?:在\s*)?(?:经过\s*)?"
+    r"(?:用力|双手|单手|手指|指尖|指腹|手掌|外力)?"
+    r"(?:挤压|按压|捏压|揉捏|用力捏|捏扁|捏碎|压扁|压碎|捏裂|按裂|受压|施压|拉扯|拉伸|切开|掰开|撕开|戳破|捏爆)"
+    r"(?:时|后|下|之后|之时|过程中|瞬间)"
+    r"[^，,。；;\n|｜]*"
+    r"(?:[，,]\s*(?:露出|显露|呈现|透出内部|挤出|溢出|流出|爆出|裂开|裂成|碎成|碎裂|伴随|形成|产生|变成|化为|并|且|随后|回弹|复原|恢复|不会)[^，,。；;\n|｜]*){0,3}",
+    re.IGNORECASE,
+)
+
+# Unconditional hidden soft-core / marshmallow-filling spoilers in `全局一致设定`
+# e.g. "，内部为柔软可塑的粉黄蓝三色软芯" / "内包黄、粉、蓝三色蓬松绵密内芯"
+# (Preserves transparent resin embeds like "内部可见少量细小自然气泡，纵向密封嵌入3朵浅紫色立体仿真玫瑰花")
+_HIDDEN_FILLING_CORE_CLAUSE_RE = re.compile(
+    r"(?:[；;，,、]\s*)?"
+    r"(?:内部(?:为|是|包裹(?:着)?|填充(?:着)?|藏有|含有)|内包(?:裹)?|内填(?:充)?|里面(?:为|是|包裹(?:着)?|填充(?:着)?))"
+    r"[^，,。；;\n|｜]*?"
+    r"(?:内芯|软芯|泥芯|棉芯|夹心|内馅|流心|爆浆|软泥|棉花糖质感)[^，,。；;\n|｜]*",
+    re.IGNORECASE,
+)
+
+# Neutralize brittle/crackle shell wording on intact/unboxing shots ("薄脆外壳" / "薄脆壳" / "脆皮壳" -> "外壳")
+_BRITTLE_CRACKLE_SHELL_OUTER_RE = re.compile(r"(?:薄脆|脆皮)(?:外)?壳")
+_BRITTLE_CRACKLE_SURFACE_RE = re.compile(r"(?:薄脆|脆皮)(表皮|表层)")
 
 
 def sanitize_product_name_for_rigid_shot(product_name: str) -> str:
@@ -710,11 +740,15 @@ def is_intact_non_deforming_shot(
 
 
 def sanitize_non_deforming_shot_text(text: str) -> str:
-    """Remove pink-elephant deformation triggers & squishy/elastic tokens from non-deforming shot text."""
+    """Remove pink-elephant deformation triggers, cracking/core spoilers & squishy tokens from non-deforming shot text."""
     raw = str(text or "")
     if not raw:
         return ""
     cleaned = _STATIC_TRIGGER_LABEL_RE.sub("", raw)
+    cleaned = _CONDITIONAL_CRACK_OR_DEFORM_CLAUSE_RE.sub("", cleaned)
+    cleaned = _HIDDEN_FILLING_CORE_CLAUSE_RE.sub("", cleaned)
+    cleaned = _BRITTLE_CRACKLE_SHELL_OUTER_RE.sub("外壳", cleaned)
+    cleaned = _BRITTLE_CRACKLE_SURFACE_RE.sub(r"\1", cleaned)
     cleaned = _PINK_ELEPHANT_PRESSURE_RE.sub("", cleaned)
     cleaned = _PINK_ELEPHANT_DEFORM_RE.sub("轮廓挺括饱满、稳固清晰，", cleaned)
     cleaned = _GLOBAL_SOFT_ELASTIC_DETOX_RE.sub("", cleaned)
@@ -722,6 +756,7 @@ def sanitize_non_deforming_shot_text(text: str) -> str:
     cleaned = re.sub(r"([，,、；;])\s*[，,、；;]+", r"\1", cleaned)
     cleaned = re.sub(r"([：:])\s*[，,、；;]+", r"\1", cleaned)
     cleaned = re.sub(r"[，,、；;]+([。！？])", r"\1", cleaned)
+    cleaned = re.sub(r"[，,、；;]+(?=\s*(?:\n|$))", "", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     return cleaned.strip()
 

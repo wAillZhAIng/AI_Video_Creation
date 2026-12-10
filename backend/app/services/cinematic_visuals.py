@@ -139,7 +139,25 @@ def build_visual(session,settings,project_id,payload,uploaded=False):
         # Keep the full source/IDs in the snapshot, but render only visual facts
         # for the image encoder; DB metadata is not a scene description.
         facts={k:context[k] for k in ['visual_prompt','camera_move','lighting','photography','environment']}
-        if product_only:facts['product_presentation']=[p.get('state',{}) for p in context.get('products',[])]
+        if product_only:
+            from app.services.product_continuity import (
+                infer_shot_product_state,
+                is_intact_non_deforming_shot,
+                is_static_product_shot,
+                sanitize_non_deforming_shot_text,
+            )
+            raw_ps = (context.get('production') or {}).get('product_state')
+            vp_raw = str(context.get('visual_prompt') or '')
+            act_raw = str(context.get('action') or '')
+            shot_ps = dict(raw_ps) if isinstance(raw_ps, dict) else infer_shot_product_state(vp_raw, act_raw, str(shot.scene_title or ''))
+            prod_cfg = context.get('production') or {}
+            has_act_ref = bool(prod_cfg.get('action_reference_enabled') or prod_cfg.get('single_action_reference'))
+            if not has_act_ref and (
+                is_static_product_shot(vp_raw, act_raw, shot_state=shot_ps)
+                or is_intact_non_deforming_shot(vp_raw, act_raw, shot_state=shot_ps)
+            ):
+                facts['visual_prompt'] = sanitize_non_deforming_shot_text(str(facts.get('visual_prompt') or ''))
+            facts['product_presentation']=[p.get('state',{}) for p in context.get('products',[])]
         else:
             facts['wardrobe_and_materials']=[{'kind':e['kind'],'design':e['logical_id'],'spec':e['spec']} for e in context['entities'] if e['kind']=='wardrobe']
             facts['physical_states']=context['production'].get('wardrobe_states',{})
