@@ -186,10 +186,11 @@ def _plan(session, settings, project_id, node_id, payload):
                     or run.snapshot_json.get('routes', {}).get('video_generation', {}).get('selected') or {})
                     .get('service_snapshot') or run.snapshot_json.get('services', {}).get('video', {}))
         contract = selected.get('settings', {}).get('video_contract')
-        if contract in {'lk888-h3-v2', 'wan26-i2v'}:
-            lower = 4 if contract == 'lk888-h3-v2' else 2
-            if target != int(target) or not lower <= target <= 15:
-                raise AppError(422, 'audio_resolution_target_duration', f'当前视频接口要求 {lower}～15 秒整数，请调整时长')
+        if contract in {'lk888-h3-v2', 'wan26-i2v', 'seedance-relay-v1'}:
+            lower = 4 if contract in {'lk888-h3-v2', 'seedance-relay-v1'} else 2
+            upper = 60 if contract == 'seedance-relay-v1' else 15
+            if target != int(target) or not lower <= target <= upper:
+                raise AppError(422, 'audio_resolution_target_duration', f'当前视频接口要求 {lower}～{upper} 秒整数，请调整时长')
         parameters = {'target_duration_seconds': target}
         roots = ['video:' + shot.id]
         summary = f'仅重新生成本镜 {target:g} 秒视频，再执行混音和后处理；保留已完成配音。'

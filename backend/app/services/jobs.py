@@ -498,13 +498,13 @@ async def worker(settings: Settings, session_factory):
 async def process_video_tick(settings: Settings, session_factory):
     with session_factory() as session:
         records_query = select(GenerationJob.id,GenerationJob.provider).where(
-            GenerationJob.provider.in_(["comfyui_h3","cloud_video_jobs_v1","cloud_wan26_i2v","cloud_lk888_h3_v2"]),
+            GenerationJob.provider.in_(["comfyui_h3","cloud_video_jobs_v1","cloud_wan26_i2v","cloud_lk888_h3_v2","cloud_seedance_relay_v1"]),
             GenerationJob.status.in_(["queued", "running"]),
             GenerationJob.provider_job_id.is_not(None),
         )
         records = list(session.execute(records_query.order_by(GenerationJob.created_at)))
     for job_id, provider_name in records:
-        if provider_name in {'cloud_wan26_i2v','cloud_lk888_h3_v2'}:
+        if provider_name in {'cloud_wan26_i2v','cloud_lk888_h3_v2','cloud_seedance_relay_v1'}:
             now=time.monotonic()
             if now < _wan_poll_after.get(job_id,0):continue
             _wan_poll_after[job_id]=now+(15 if provider_name=='cloud_wan26_i2v' else 10)
@@ -538,7 +538,7 @@ async def process_video_tick(settings: Settings, session_factory):
                 # Once a provider ID exists, any status/download/local error is
                 # not a provider-declared failure. Retain the ID and block a
                 # second billable POST until the original task is reconciled.
-                cannot_check = job.provider in {'cloud_video_jobs_v1','cloud_wan26_i2v','cloud_lk888_h3_v2'} and bool(job.provider_job_id)
+                cannot_check = job.provider in {'cloud_video_jobs_v1','cloud_wan26_i2v','cloud_lk888_h3_v2','cloud_seedance_relay_v1'} and bool(job.provider_job_id)
                 if cannot_check:
                     job.status='unknown';job.error_code='provider_status_unknown'
                     job.error_message='无法确认或取回已提交的云端任务；请恢复服务配置并核对供应商原任务，未重复提交'

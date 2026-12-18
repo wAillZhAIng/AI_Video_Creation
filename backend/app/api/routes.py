@@ -1128,7 +1128,7 @@ async def generate_for_shot(
     if expected_reference_fingerprint is not None and expected_reference_fingerprint != native_reference_fingerprint:
         raise AppError(409, 'reference_video_snapshot_mismatch', '本次提交的参考视频冻结快照不匹配，未发送生成请求')
     if motion_references:
-        if settings.h3_demo_mode or provider.name!='comfyui_h3':
+        if settings.h3_demo_mode or provider.name not in {'comfyui_h3', 'cloud_lk888_h3_v2', 'cloud_seedance_relay_v1'}:
             raise AppError(409,'native_reference_video_provider_unsupported','所选服务未实现 MiniMax H3 原生参考视频；未提交或退回纯文本生成')
         if frozen_retry_input is None:
             require_project_reference_access(session, shot.project_id, motion_references)
@@ -1343,8 +1343,8 @@ async def generate_for_shot(
     job.progress = 1.0 if accepted.status == "succeeded" else 0.0
     if accepted.metadata.get("workflow"):
         job.workflow_version = accepted.metadata["workflow"]
-    if job.provider == 'cloud_lk888_h3_v2':
-        safe_keys = ('seed_applied', 'negative_prompt_applied', 'negative_prompt_method', 'request_resolution', 'requested_width', 'requested_height', 'actual_dimensions_unverified', 'reference_uploads', 'request_model', 'configured_model', 'prompt_adjustment', 'original_prompt_characters', 'sent_prompt_characters', 'sent_prompt_sha256', 'sent_prompt', 'prompt_identifier_aliases')
+    if job.provider in {'cloud_lk888_h3_v2', 'cloud_seedance_relay_v1'}:
+        safe_keys = ('seed_applied', 'negative_prompt_applied', 'negative_prompt_method', 'request_resolution', 'requested_duration', 'requested_ratio', 'requested_width', 'requested_height', 'actual_dimensions_unverified', 'reference_uploads', 'motion_reference_uploads', 'request_model', 'configured_model', 'client_request_id', 'prompt_adjustment', 'original_prompt_characters', 'sent_prompt_characters', 'sent_prompt_sha256', 'sent_prompt', 'prompt_identifier_aliases')
         job.parameters_json = {**job.parameters_json, 'provider_submission': {key: accepted.metadata[key] for key in safe_keys if key in accepted.metadata}}
     if accepted.metadata.get('workflow_sha256'):
         job.parameters_json={**job.parameters_json,
@@ -1408,7 +1408,7 @@ def get_job(job_id: str, session: Session = Depends(get_db)) -> dict[str, Any]:
 @router.post("/jobs/{job_id}/reconcile", status_code=status.HTTP_202_ACCEPTED)
 def reconcile_job(request: Request, job_id: str, session: Session = Depends(get_db)) -> dict[str, Any]:
     job = required(session, GenerationJob, job_id, "任务")
-    if job.status != 'unknown' or not job.provider_job_id or job.provider not in {'cloud_video_jobs_v1','cloud_wan26_i2v','cloud_lk888_h3_v2'}:
+    if job.status != 'unknown' or not job.provider_job_id or job.provider not in {'cloud_video_jobs_v1','cloud_wan26_i2v','cloud_lk888_h3_v2','cloud_seedance_relay_v1'}:
         raise AppError(409, 'job_reconcile_unavailable', '只有持有供应商任务 ID 的未知云端任务可重新查询，不能重发生成请求')
     snapshot = job.parameters_json.get('service_snapshot')
     if not snapshot:

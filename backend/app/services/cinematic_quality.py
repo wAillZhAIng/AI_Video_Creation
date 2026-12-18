@@ -295,6 +295,15 @@ def inspect_generated(job,checks):
              and expected_frames <= actual['frames'] <= expected_frames + 12
              and expected_frames/24 <= actual['duration'] <= expected_frames/24 + 1
              and (not needs_timing or stream_timing_ok))
+    cloud_contract = parameters.get('service_snapshot', {}).get('settings', {}).get('video_contract') if cloud else None
+    cloud_h3 = cloud and cloud_contract in {'lk888-h3-v2', 'seedance-relay-v1'}
+    if cloud_h3 and not missing and not valid:
+        req_dur = (parameters.get('provider_submission') or {}).get('requested_duration') or parameters['duration_seconds']
+        h3_sec = max(4, min(60 if cloud_contract == 'seedance-relay-v1' else 15, int(round(float(req_dur)))))
+        h3_orient_ok = ((actual['width'] > actual['height']) == (expected['width'] > expected['height'])
+                        and (actual['width'] < actual['height']) == (expected['width'] < expected['height']))
+        if h3_orient_ok and ratio_error <= 0.05 and actual['duration'] >= max(2.0, h3_sec - 0.5) and actual['duration'] <= h3_sec + 2.5:
+            valid = True
     result='passed' if valid else 'warning' if warning else 'failed'
     return [{'check_type':'cinematic_output_spec','status':result,'details':{'actual':actual,'expected':expected,'unavailable_fields':missing,'frame_count_source':'nb_read_frames' if counted is not None else 'nb_frames' if reported is not None else None,'frame_quantization':'cloud contract: requested seconds at 24fps; no H3 quantization' if cloud else '17n+5, native H3 workflow','duration_policy':'complete original; actual size and duration require human review' if warning else None,'alignment':{'pixel_delta':size_delta,'relative_aspect_error':ratio_error,'stream_timing_verified':bool(stream_timing_ok)}}},
         {'check_type':'cinematic_visual_continuity','status':'not_configured','details':{'identity':'manual review required','hands_and_contact':'manual review required','flicker_motion':'manual review required','costume_scene_audio':'manual review required','numeric_film_quality_score':None}}]

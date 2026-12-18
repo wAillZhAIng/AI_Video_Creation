@@ -60,6 +60,9 @@ def select_video_service(session, settings, project_id, service_id=None, model_i
     if contract == 'lk888-h3-v2':
         from app.services.lk888_h3 import Lk888H3Video
         return service, snapshot, Lk888H3Video(settings, snapshot, reveal(service.encrypted_secret))
+    if contract == 'seedance-relay-v1':
+        from app.services.seedance_relay import SeedanceRelayVideo
+        return service, snapshot, SeedanceRelayVideo(settings, snapshot, reveal(service.encrypted_secret))
     if contract == 'wan26-i2v':
         return service, snapshot, Wan26ImageToVideo(settings, snapshot, reveal(service.encrypted_secret))
     if contract != 'video-jobs-v1':
@@ -230,6 +233,9 @@ def existing_provider(session,settings,snapshot):
     if contract=='lk888-h3-v2':
         from app.services.lk888_h3 import Lk888H3Video
         adapter=Lk888H3Video
+    elif contract=='seedance-relay-v1':
+        from app.services.seedance_relay import SeedanceRelayVideo
+        adapter=SeedanceRelayVideo
     else:
         adapter=Wan26ImageToVideo if contract=='wan26-i2v' else CloudVideoJobs
     return adapter(settings,snapshot,reveal(service.encrypted_secret))

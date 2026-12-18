@@ -555,20 +555,39 @@ def plan_monotonic_shot_slices(
                 or e_end > source_duration + 0.5
             )
             if bounds_invalid or (not is_explicit_src and header_timeline_exceeds_source):
+                # Keep Step 1's valid scene-cut slice (or fill proportional math slice)
+                # instead of stripping the reference video completely when script duration > source video duration.
                 reason = (
                     "output_timeline_exceeds_source_without_explicit_mapping"
                     if (not is_explicit_src and header_timeline_exceeds_source)
                     else "explicit_source_out_of_bounds"
                 )
-                results[idx] = (0.0, 0.0, {
-                    "strategy": "reference_mapping_invalid",
-                    "sliced": False,
-                    "strip_reference": True,
-                    "reference_mapping_invalid": True,
-                    "reason": reason,
-                    "requested_range": [round(e_start, 3), round(e_end, 3)],
-                    "source_duration": round(source_duration, 3),
-                })
+                if results[idx] is not None:
+                    prev_start, prev_end, prev_meta = results[idx]
+                    prev_meta = dict(prev_meta)
+                    prev_meta["fallback_from_out_of_bounds_header"] = reason
+                    prev_meta["requested_range"] = [round(e_start, 3), round(e_end, 3)]
+                    prev_meta["source_duration"] = round(source_duration, 3)
+                    results[idx] = (prev_start, prev_end, prev_meta)
+                else:
+                    sr, er, mid_ratio = ratios[idx]
+                    prop_start = trim_start + sr * selected_dur
+                    prop_end = trim_start + er * selected_dur
+                    s_a, s_b = _clamp_slice_duration(
+                        prop_start, prop_end, max(1.0, durs[idx]), max_slice_seconds,
+                        anchor_mid=trim_start + mid_ratio * selected_dur,
+                    )
+                    new_start, new_end = _safe_clamp(
+                        s_a, s_b, trim_start, trim_end, source_duration, apply_guard=False
+                    )
+                    results[idx] = (new_start, new_end, {
+                        "strategy": "monotonic_proportional_partition",
+                        "sliced": True,
+                        "fallback_from_out_of_bounds_header": reason,
+                        "detected_shots_count": len(in_range),
+                        "original_range": [round(trim_start, 3), round(trim_end, 3)],
+                        "sliced_range": [new_start, new_end],
+                    })
                 continue
 
             cur_group = groups[idx]

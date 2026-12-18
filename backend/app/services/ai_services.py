@@ -72,7 +72,7 @@ def validate_configuration(module, provider, base_url, options):
             raise AppError(422, 'workflow_profile_not_supported', '内置视频工作流仅用于 ComfyUI 视频服务')
         if options.get('workflow_profile') not in ('native_h3_ref2va',):
             raise AppError(422, 'workflow_profile_invalid', '视频生成仅支持原生 MiniMax H3 Ref2VA 直连工作流')
-    if provider == 'video_api' and options.get('video_contract') not in (None, '', 'video-jobs-v1', 'wan26-i2v', 'lk888-h3-v2'):
+    if provider == 'video_api' and options.get('video_contract') not in (None, '', 'video-jobs-v1', 'wan26-i2v', 'lk888-h3-v2', 'seedance-relay-v1'):
         raise AppError(422, 'video_contract_invalid', '请选择已实现的视频接口契约')
     prompt_limit = options.get('max_prompt_characters')
     if prompt_limit is not None:
@@ -82,8 +82,11 @@ def validate_configuration(module, provider, base_url, options):
             raise AppError(422, 'invalid_prompt_limit', '云端提示词字数上限必须为正整数或留空')
     if provider == 'video_api' and options.get('video_contract') == 'lk888-h3-v2':
         target = urlsplit(base_url)
-        if target.scheme != 'https' or target.hostname != 'api.lk888.ai' or target.port not in (None, 443) or target.path.rstrip('/') not in ('', '/v1'):
-            raise AppError(422, 'lk888_endpoint_invalid', '零度 H3 请选择 https://api.lk888.ai 或 https://api.lk888.ai/v1')
+        if target.scheme != 'https' or target.hostname not in ('api.lk888.ai', 'api.vectron.meta-stone.com') or target.port not in (None, 443) or target.path.rstrip('/') not in ('', '/v1', '/v2', '/v2/video_generation'):
+            raise AppError(422, 'lk888_endpoint_invalid', 'MiniMax H3 V2 请选择 https://api.lk888.ai/v1 或 https://api.vectron.meta-stone.com/v2')
+    if provider == 'video_api' and options.get('video_contract') == 'seedance-relay-v1':
+        from app.services.seedance_relay import relay_origin_snapshot
+        relay_origin_snapshot({'base_url': base_url})
     if provider == 'video_api' and options.get('video_contract') == 'wan26-i2v' and urlsplit(base_url).path.rstrip('/') != '/api/v1':
         raise AppError(422, 'wan_endpoint_invalid', '万相 2.6 请使用供应商原生 /api/v1 地址，不要填写聊天接口 /compatible-mode/v1')
     if provider == 'local_asr':
@@ -106,7 +109,8 @@ def validate_configuration(module, provider, base_url, options):
         url = urlsplit(base_url)
         if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise AppError(422, 'invalid_service_url', '服务地址必须是 HTTP(S)，禁止嵌入凭据、查询参数或片段')
-        if provider not in ('comfyui','local_llm') and url.scheme != 'https':
+        allow_http_cloud = (provider == 'video_api' and options.get('video_contract') == 'seedance-relay-v1')
+        if provider not in ('comfyui','local_llm') and url.scheme != 'https' and not allow_http_cloud:
             raise AppError(422, 'cloud_https_required', '云端兼容服务必须使用 HTTPS')
         trusted_local = is_trusted_local_service(base_url, options) if provider in {'comfyui', 'local_llm'} else False
         if provider == 'comfyui' and url.scheme == 'http' and url.hostname not in ('127.0.0.1', 'localhost', '::1') and not trusted_local:
@@ -422,19 +426,58 @@ async def probe_service(service, settings):
                 result.update(status='reachable', error='ComfyUI 可以连接，但所选图像模型、编码器、VAE或必要节点不齐；请按已安装权重填写模型后重试', diagnostic_code='comfy_image_not_ready', generation_ready=False)
         else:
             probe_snapshot = snapshot
-            if service.provider == 'video_api' and service.settings_json.get('video_contract') == 'wan26-i2v':
+            probe_path = '/models'
+            is_vectron_h3 = (
+                service.provider == 'video_api'
+                and 'api.vectron.meta-stone.com' in str(snapshot.get('base_url') or '')
+            )
+            is_seedance_relay = (
+                service.provider == 'video_api'
+                and service.settings_json.get('video_contract') == 'seedance-relay-v1'
+            )
+            if is_vectron_h3:
+                from urllib.parse import urlunsplit
+                p_url = urlsplit(str(snapshot.get('base_url') or ''))
+                probe_snapshot = {**snapshot, 'base_url': urlunsplit((p_url.scheme, p_url.netloc, '', '', ''))}
+                probe_path = '/v2/query/video_generation'
+            elif is_seedance_relay:
+                from app.services.seedance_relay import relay_origin_snapshot
+                probe_snapshot = relay_origin_snapshot(snapshot)
+                probe_path = '/v1/usage?days=1'
+            elif service.provider == 'video_api' and service.settings_json.get('video_contract') == 'wan26-i2v':
                 base = snapshot['base_url'].rstrip('/')
                 if not base.endswith('/api/v1'):
                     raise AppError(422, 'wan_endpoint_invalid', '万相 2.6 请使用供应商原生 /api/v1 地址')
                 probe_snapshot = {**snapshot, 'base_url': base[:-len('/api/v1')] + '/compatible-mode/v1'}
                 result['model_list_source'] = 'same provider origin, OpenAI-compatible /models; not a video task test'
-            response = await service_request(settings, probe_snapshot, 'GET', '/models', secret, client_timeout=10.0)
+            response = await service_request(settings, probe_snapshot, 'GET', probe_path, secret, client_timeout=10.0)
             result['http_status'] = response.status_code
             if service.provider == 'video_api':
                 contract = service.settings_json.get('video_contract', '')
-                result['video_contract'] = {'configured': contract or None, 'state': 'unverified',
-                    'source': '模型列表检查不验证 /video/jobs 协议或视频生成能力'}
-            if response.status_code in (404, 405):
+                verified_contract = (is_vectron_h3 or is_seedance_relay) and response.status_code == 200
+                result['video_contract'] = {'configured': contract or None, 'state': 'verified' if verified_contract else 'unverified',
+                    'source': ('GET /v1/usage 认证与余额已验证' if is_seedance_relay else ('GET /v2/query/video_generation 认证与端点连通性已验证' if is_vectron_h3 else '模型列表检查不验证 /video/jobs 协议或视频生成能力'))}
+            if is_vectron_h3 and response.status_code == 200:
+                result.update(
+                    status='connected',
+                    models=[{'id': 'MiniMax/MiniMax-H3', 'source': 'Meta-Stone Vectron H3 v2'}],
+                    capabilities={'reference_to_video': {'state': 'detected', 'source': 'Meta-Stone Vectron /v2/query/video_generation auth verified'}},
+                    notice='Meta-Stone Vectron API Key 认证通过，已就绪（模型：MiniMax/MiniMax-H3，支持 480P / 768P）。',
+                )
+            elif is_seedance_relay and response.status_code == 200:
+                from app.services.seedance_relay import MODEL_SPECS
+                usage_payload = response.json() if response.content else {}
+                bal = usage_payload.get('balance') if isinstance(usage_payload, dict) else None
+                if bal is None and isinstance(usage_payload, dict):
+                    bal = usage_payload.get('remaining')
+                bal_str = f'，当前钱包余额：{bal} 元' if bal is not None else ''
+                result.update(
+                    status='connected',
+                    models=[{'id': mid, 'source': 'Seedance Relay v1 documented catalog'} for mid in MODEL_SPECS.keys()],
+                    capabilities={'reference_to_video': {'state': 'detected', 'source': 'Seedance Relay GET /v1/usage auth verified'}},
+                    notice=f'Seedance 视频中转站 API Key 认证通过，已就绪{bal_str}（支持 hua 2.5 / hua2.5flash720p / happywan / pixverse v7 等 9 个模型）。',
+                )
+            elif response.status_code in (404, 405):
                 result.update(status='reachable', error='服务器有响应，但此地址未提供 /models；请核对 API 地址并手动填写模型 ID。认证和生成能力均未验证。', model_list='not_available', diagnostic_code='model_list_unavailable')
             else:
                 response.raise_for_status()

@@ -57,7 +57,7 @@ def create_run(session, settings, project_id, payload):
             payload.width % 32 or payload.height % 32 or max(payload.width, payload.height) > 1344):
         raise AppError(422, 'local_video_dimensions', '本地H3宽高需32的倍数且不超过1344')
     if video_snapshot['provider'] == 'video_api' and video_snapshot['settings'].get('video_contract') not in {
-            'video-jobs-v1', 'wan26-i2v', 'lk888-h3-v2'}:
+            'video-jobs-v1', 'wan26-i2v', 'lk888-h3-v2', 'seedance-relay-v1'}:
         raise AppError(409, 'video_contract_required', '请选择已实现的视频任务协议；聊天接口不能代替视频生成')
 
     options = payload.model_dump()

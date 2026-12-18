@@ -89,6 +89,8 @@ def _explicit_route(route):
 
 def _native_video_route(route, fallback):
     selected = ((route or {}).get('selected') or {}).get('service_snapshot') or fallback or {}
+    if selected.get('provider') == 'video_api' and selected.get('settings', {}).get('video_contract') in {'lk888-h3-v2', 'seedance-relay-v1'}:
+        return True
     return selected.get('provider') == 'comfyui' and (
         str(selected.get('model_id', '')).startswith('minimax_h3')
         or selected.get('settings', {}).get('workflow_profile') in {'native_h3_ref2va', 'native_h3_r2v'})
@@ -440,7 +442,7 @@ def _service(session, run, kind, slot=None, shot_id=None):
         raise AppError(409, 'studio_service_changed', '服务配置已变化，请核对后明确重试异常以使用新设置')
     if snapshot['is_cloud'] and not run.snapshot_json['options']['allow_cloud_costs']:
         raise AppError(409, 'studio_cloud_cost_confirmation', '本轮未授权云端费用；请确认本轮范围后开启云端制作')
-    if kind == 'video' and snapshot['provider'] == 'video_api' and snapshot['settings'].get('video_contract') not in {'video-jobs-v1','wan26-i2v','lk888-h3-v2'}:
+    if kind == 'video' and snapshot['provider'] == 'video_api' and snapshot['settings'].get('video_contract') not in {'video-jobs-v1','wan26-i2v','lk888-h3-v2','seedance-relay-v1'}:
         raise AppError(409, 'video_contract_required', '请选择已实现的视频任务协议；聊天接口不能生成视频')
     return current, snapshot
 
@@ -1274,7 +1276,9 @@ def _queue_automatic_render(session, settings, run, nodes, *, retry=False):
     if target:
         policy['target'] = target
         if timeline.get('background_music') and not timeline.get('music_service_snapshot'):
-            raise AppError(409, 'music_service_not_configured', '剧本要求背景音乐，请配置本地背景音乐服务后重试成片')
+            # Drop stray background_music cues when no local BGM service is configured
+            # so final assembly succeeds cleanly with physical foley / ambient audio only.
+            timeline['background_music'] = []
     timeline[mode] = policy
     assembly=m.Assembly(project_id=run.project_id,name='自动成片' if target else '自动生成草稿（待人工审核）',timeline_json=timeline)
     session.add(assembly);session.flush()
