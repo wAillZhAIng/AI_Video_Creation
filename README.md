@@ -18,6 +18,19 @@ docker compose up -d
 
 详细说明：[Windows](docs/INSTALL_WINDOWS.md) · [macOS](docs/INSTALL_MACOS.md) · [本地 H3 部署](docs/local-inference.md) · [故障排查](docs/TROUBLESHOOTING_ZH.md)。
 
+## 一键启动（不用 Docker，Windows / Linux / macOS）
+
+需要 Python 3.12+ 与 Node.js 18+。克隆后在仓库根目录运行对应启动器：
+
+| 系统 | 启动方式 |
+| --- | --- |
+| Windows | 双击 `start.bat`（或 `powershell -ExecutionPolicy Bypass -File start.ps1`） |
+| Linux | `./start.sh` |
+| macOS | 双击 `start.command`（或终端运行 `./start.sh`） |
+
+启动器会自动：检查 Python/Node，创建或复用 `.venv` 并安装 `backend/requirements-portable*.txt`，在 `frontend/dist` 缺失或过期时执行 `npm ci && npm run build`，缺少 `.env` 时从 `.env.example` 复制，然后以 `python -m app` 启动后端并打开浏览器（默认 http://127.0.0.1:8765，可用 `.env` 中的 `APP_HOST` / `APP_PORT` 修改；`--no-browser` 或 `VIDEO_FACTORY_NO_BROWSER=1` 不打开浏览器）。
+
+只需在 `.env` 中按本机实际情况配置模型与 GPU：`VIDEO_FACTORY_RUNTIME_ROOT`（GPU 运行时目录，Windows 默认 `E:/VideoFactoryRuntime`，其他系统默认 `~/VideoFactoryRuntime`）、`VIDEO_FACTORY_MODELS_ROOT`（模型目录，Windows 默认 `E:/Models`，其他系统默认 `~/Models`）、`CUDA_VISIBLE_DEVICES`、`COMFYUI_BASE_URL` 等，详见 `.env.example`。Linux 原生运行时启动器会生成 `data/.secrets/master.key` 用于加密云端密钥，请与 `data/` 一起备份。
 ## 配置本地 MiniMax H3 Ref2VA
 
 在 GPU 主机独立安装 ComfyUI、MiniMax H3 Ref2VA 节点、模型权重与所需的 4-step LoRA。项目提供 `scripts/local_inference/` 的本地 ComfyUI 启动与检查工具，但不会下载、移动或打包模型权重。
