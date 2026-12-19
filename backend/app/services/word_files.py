@@ -1,6 +1,7 @@
 """Read visible Word content in document order, with source block identifiers."""
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -172,8 +173,9 @@ def _archive_blocks(data, limit):
 def _legacy_to_docx(data, extension, limit):
     converter = shutil.which('soffice') or shutil.which('libreoffice')
     if not converter:
-        paths = [Path('C:/Program Files/LibreOffice/program/soffice.com'),
-                 Path('C:/Program Files/LibreOffice/program/soffice.exe')]
+        paths = ([Path('C:/Program Files/LibreOffice/program/soffice.com'),
+                  Path('C:/Program Files/LibreOffice/program/soffice.exe')] if os.name == 'nt'
+                 else [Path('/Applications/LibreOffice.app/Contents/MacOS/soffice')])
         converter = next((str(path) for path in paths if path.is_file()), None)
     if not converter:
         raise AppError(503, 'word_converter_unavailable', '旧版 Word 和 RTF 需要本机 LibreOffice 转换器')
