@@ -27,7 +27,10 @@ sys.path.insert(0, str(ROOT / 'backend'))
 from app.schemas_routing import RuntimeJob, RuntimeReceipt
 from deployment_common import file_digest as digest
 
-RUNTIME = Path('E:/VideoFactoryRuntime')
+# Runtime root: explicit override, else parent of the backend manifest root, else the Windows default.
+RUNTIME = Path(os.getenv('VIDEO_FACTORY_RUNTIME_ROOT')
+               or (Path(os.environ['VIDEO_FACTORY_RUNTIME_MANIFEST_ROOT']).parent
+                   if os.getenv('VIDEO_FACTORY_RUNTIME_MANIFEST_ROOT') else 'E:/VideoFactoryRuntime'))
 MODEL_ID = 'latentsync-1.5'
 COMMIT = '02b975b9ade6f55644d4629e64a56cd36fc07f1d'
 
@@ -290,7 +293,10 @@ def main():
                 if sha(cached) != sha(item):
                     raise ValueError('Existing face-landmark cache differs; preserved for review')
             else:
-                os.link(item,cached)
+                try:
+                    os.link(item,cached)
+                except OSError:  # cross-device or FUSE mounts (e.g. Colab Drive) reject hard links
+                    shutil.copy2(item,cached)
         os.chdir(workspace)
         sys.path.insert(0,str(repo))
         with offline():

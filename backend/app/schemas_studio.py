@@ -32,6 +32,7 @@ class PipelineStart(StudioInput):
     force_shot_ids:list[str]=Field(default_factory=list)
     auto_tier_routing:bool=True
     auto_carryover_frame:bool=False
+    require_lip_sync:bool=False
 
     @model_validator(mode='after')
     def explicit_inputs(self):

@@ -104,7 +104,7 @@ def preflight(job, repo, model_dir):
     result = subprocess.run(['git', '-C', str(repo / 'third_party/Matcha-TTS'), 'rev-parse', 'HEAD'], capture_output=True, text=True,
                             shell=False, creationflags=0x08000000 if os.name == 'nt' else 0)
     if result.returncode or result.stdout.strip() != MATCHA_COMMIT:
-        provenance = Path('E:/VideoFactoryRuntime/manifests/cosyvoice3_code.json')
+        provenance = Path(os.getenv('VIDEO_FACTORY_RUNTIME_MANIFEST_ROOT') or 'E:/VideoFactoryRuntime/manifests') / 'cosyvoice3_code.json'
         snapshot = json.loads(provenance.read_text(encoding='utf-8')).get('matcha_snapshot', {}) if provenance.exists() else {}
         if snapshot.get('commit') != MATCHA_COMMIT or snapshot.get('method') != 'official_fixed_commit_archive_each_Git_blob_verified' or len(snapshot.get('files', [])) != 107:
             raise ValueError('Matcha fixed submodule/snapshot provenance missing')

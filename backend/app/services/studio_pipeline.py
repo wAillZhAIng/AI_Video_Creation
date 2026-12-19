@@ -124,7 +124,7 @@ def _predecessor(nodes, entry):
                  if n['id'] == identifier and n.get('video_id')), None)
 
 
-def _append_media_nodes(session, shot, nodes, routes, quality, audio_policy='auto'):
+def _append_media_nodes(session, shot, nodes, routes, quality, audio_policy='auto', require_lip_sync=False):
     route = routes['dialogue_generation']
     lines = [line for line in session.scalars(select(m.DialogueLine).where(m.DialogueLine.shot_id == shot.id)
                                 .order_by(m.DialogueLine.order, m.DialogueLine.id)) if line.text.strip()]
@@ -147,7 +147,8 @@ def _append_media_nodes(session, shot, nodes, routes, quality, audio_policy='aut
         entry['route']=copy.deepcopy(route)
         nodes.append(entry)
     controls = production_context(session, shot)[3].get('requested_controls', {})
-    if controls.get('require_lip_sync') is True:
+    # Project-level start option or per-shot cinematic control; only speaking shots get lip sync.
+    if controls.get('require_lip_sync') is True or (require_lip_sync and previous.startswith('audio_mix:')):
         entry = node('lip_sync', shot.id, [previous])
         entry.update(route=copy.deepcopy(routes['lip_sync']), required=True)
         nodes.append(entry); previous = entry['id']
@@ -369,7 +370,7 @@ def create_pipeline(session, settings, project_id, options, *, prior_quality=Non
         if shot.id in invalid_reference_mapping_shots:
             entry['reference_mapping_invalid'] = True
         nodes.append(entry)
-        _append_media_nodes(session, shot, nodes, routes_by_shot[shot.id], shot.id in quality_postprocess,raw['dialogue_audio_policy'])
+        _append_media_nodes(session, shot, nodes, routes_by_shot[shot.id], shot.id in quality_postprocess,raw['dialogue_audio_policy'],bool(raw.get('require_lip_sync', False)))
         if shot.id in direct_native_shots:
             for media_node in nodes:
                 if media_node['kind'] == 'tts' and media_node.get('shot_id') == shot.id:
