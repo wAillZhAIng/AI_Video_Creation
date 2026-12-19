@@ -5,5 +5,4 @@
 /scripts/local_inference/**/*.py text eol=lf
 /scripts/local_inference/*.py text eol=lf
 /runtime-manifests/*.json text eol=lf
-/VideoFactory管理/*.bat -text
 start.command text eol=lf
