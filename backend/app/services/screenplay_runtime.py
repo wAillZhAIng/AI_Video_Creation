@@ -14,12 +14,13 @@ import httpx
 from app.core.config import PROJECT_ROOT
 from app.core.errors import AppError
 from app.core.paths import safe_media_path
+from app.core.runtime_paths import manifest_root, runtime_root, venv_python
 
 BASE='http://127.0.0.1:8771/v1'
 MODEL='Qwen/Qwen3-VL-2B-Instruct'
-PYTHON=Path('E:/VideoFactoryRuntime/envs/screenplay_qwen/Scripts/python.exe')
+PYTHON=venv_python(runtime_root()/'envs/screenplay_qwen')
 SCRIPT=PROJECT_ROOT/'scripts/serve_screenplay_qwen.py'
-MANIFEST=Path('E:/VideoFactoryRuntime/manifests/screenplay_qwen_environment.json')
+MANIFEST=manifest_root()/'screenplay_qwen_environment.json'
 _locks=weakref.WeakKeyDictionary()
 _process=None
 

@@ -10,13 +10,15 @@ sys.dont_write_bytecode=True
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'backend'))
 from app.schemas_routing import RuntimeJob,RuntimeReceipt
+from app.core.runtime_paths import manifest_root,models_root,runtime_root
 MODEL_ID='indextts-2.5'
 CODE_COMMIT='ee40fa7d6c6b8a2c7f06105f9f1e65775b74868c'
 MODEL_REVISION='c39ce5ba981572cb187443877ff559dfb246ce63'
-APP=Path('E:/VideoFactoryRuntime/apps/IndexTTS')
-MODELS=Path('E:/Models/Factory/IndexTTS-2.5')
-PLAN=Path('E:/VideoFactoryRuntime/manifests/indextts25_plan.json')
-CODE_RECORD=Path('E:/VideoFactoryRuntime/manifests/indextts25_code.json')
+RUNTIME=runtime_root()
+APP=RUNTIME/'apps/IndexTTS'
+MODELS=models_root()/'Factory/IndexTTS-2.5'
+PLAN=manifest_root()/'indextts25_plan.json'
+CODE_RECORD=manifest_root()/'indextts25_code.json'
 PLAN_SHA256='d77baed1ac63c03058e03abe8dda56137b009bfc585d345db055acd306b83a59'
 CODE_RECORD_SHA256='36e8b3911dba33e5865b66a6fdfd03a1a59f5f6337cfad3cdaf6d213ca62054d'
 
@@ -96,13 +98,13 @@ def main():
         repo,model_dir=Path(args.repo).resolve(),Path(args.model_dir).resolve()
         output,receipt_path,reference,text,device,bf16,speed,language,seed,component_count=preflight(job,repo,model_dir)
         receipt.inputs_sha256={'reference_audio':digest(reference),'text_utf8':hashlib.sha256(text.encode()).hexdigest(),'job_json':digest(args.job)}
-        cache='E:/VideoFactoryRuntime/cache/indextts25'
+        cache=(RUNTIME/'cache/indextts25').as_posix()
         os.environ.update({'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','HF_DATASETS_OFFLINE':'1','MODELSCOPE_OFFLINE':'1',
-            'HF_HOME':'E:/Models/.cache/huggingface','HF_HUB_CACHE':str(model_dir/'hf_cache'),'HF_HUB_DISABLE_TELEMETRY':'1','HF_HUB_DISABLE_IMPLICIT_TOKEN':'1',
+            'HF_HOME':(models_root()/'.cache/huggingface').as_posix(),'HF_HUB_CACHE':str(model_dir/'hf_cache'),'HF_HUB_DISABLE_TELEMETRY':'1','HF_HUB_DISABLE_IMPLICIT_TOKEN':'1',
             'MODELSCOPE_CACHE':cache+'/modelscope','TORCH_HOME':cache+'/torch','NLTK_DATA':cache+'/nltk_data',
             'CUDA_CACHE_PATH':cache+'/cuda','TORCH_EXTENSIONS_DIR':cache+'/torch_extensions','TRITON_CACHE_DIR':cache+'/triton',
             'XDG_CACHE_HOME':cache,'NUMBA_CACHE_DIR':cache+'/numba','MPLCONFIGDIR':cache+'/matplotlib',
-            'TEMP':'E:/VideoFactoryRuntime/temp','TMP':'E:/VideoFactoryRuntime/temp','TOKENIZERS_PARALLELISM':'false','OMP_NUM_THREADS':'2','MKL_NUM_THREADS':'2'})
+            'TEMP':(RUNTIME/'temp').as_posix(),'TMP':(RUNTIME/'temp').as_posix(),'TOKENIZERS_PARALLELISM':'false','OMP_NUM_THREADS':'2','MKL_NUM_THREADS':'2'})
         for path in (cache,cache+'/cuda',cache+'/torch_extensions',cache+'/triton',cache+'/numba',cache+'/matplotlib'):Path(path).mkdir(parents=True,exist_ok=True)
         if device=='cpu':os.environ['CUDA_VISIBLE_DEVICES']='-1'
         def no_network(event,_args):

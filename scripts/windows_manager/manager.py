@@ -19,6 +19,8 @@ import psutil
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "backend"))
+from app.core.runtime_paths import models_root, runtime_root, venv_python  # noqa: E402
 INFERENCE = ROOT / ".local-runtime/inference"
 MANAGER = ROOT / ".local-runtime/manager"
 CONFIG = INFERENCE / "native-runtime.json"
@@ -27,7 +29,7 @@ COMFY_SCRIPT = ROOT / ".local-runtime/comfy/main.py"
 AUTHOR_SCRIPT = ROOT / "scripts/serve_screenplay_qwen.py"
 ASR_SCRIPT = ROOT / "scripts/serve_speech_recognition.py"
 ASR_PYTHON = ROOT / ".local-runtime/asr-env/Scripts/python.exe"
-ASR_MODEL = Path("E:/Models/faster-whisper-large-v3")
+ASR_MODEL = models_root() / "faster-whisper-large-v3"
 SEEDVR_RELAY = ROOT / "scripts/local_inference/share_comfy_with_seedvr.py"
 VITE_SCRIPT = ROOT / "frontend/node_modules/vite/bin/vite.js"
 JOB_SCRIPTS = tuple(
@@ -307,7 +309,7 @@ def start():
         )
 
     # The authoring model is optional and independent from direct native H3 video generation.
-    author_python = Path("E:/VideoFactoryRuntime/envs/screenplay_qwen/Scripts/python.exe")
+    author_python = venv_python(runtime_root() / "envs/screenplay_qwen")
     if not author_python.is_file():
         author_python = ROOT / ".venv/Scripts/python.exe"
     ensure_service(

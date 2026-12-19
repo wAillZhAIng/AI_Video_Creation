@@ -24,6 +24,9 @@ import urllib.error
 import urllib.request
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+from app.core.runtime_paths import executable_name, models_root, runtime_root  # noqa: E402
+
 REPO = "Comfy-Org/SeedVR2"
 COMMIT = "df48879708206a403d2a61acd55578c2e80fd233"
 SPECS = (
@@ -32,8 +35,9 @@ SPECS = (
     ("vae/seedvr2_ema_vae_fp16.safetensors", 501324814,
      "20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1"),
 )
-RUNTIME = Path("E:/VideoFactoryRuntime")
-MODELS = Path("E:/Models/H3R2V")
+RUNTIME = runtime_root()
+MODEL_ROOT = models_root()
+MODELS = MODEL_ROOT / "H3R2V"
 DTYPE_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1,
                "F8_E5M2": 1, "F8_E4M3FN": 1, "I16": 2, "U16": 2,
                "F16": 2, "BF16": 2, "I32": 4, "U32": 4, "F32": 4,
@@ -200,7 +204,8 @@ def plan_command(args):
                       "target": str(MODELS / name),
                       "partial": str(RUNTIME / "temp" / (digest + ".safetensors.partial")),
                       "existing_target": (MODELS / name).exists()})
-    disk = shutil.disk_usage(Path("E:/"))
+    disk_probe = Path(MODELS.anchor) if os.name == "nt" else next(p for p in (MODELS, *MODELS.parents) if p.exists())
+    disk = shutil.disk_usage(disk_probe)
     total = sum(x[1] for x in SPECS)
     reserve = 20 * 1024 ** 3
     required = total * 2 + reserve
@@ -214,7 +219,7 @@ def plan_command(args):
                       "reserved_after_margin_bytes": reserve, "required_free_bytes": required},
            "files": files, "excluded": ["3B Int8", "7B", "existing H3", "existing Klein", "existing RealESRGAN"],
            "gpu_submission": "NOT AUTHORIZED BY THIS COMMAND", "existing_files_policy": "Verify exact bytes/SHA/header; never skip merely by name or overwrite invalid existing file",
-           "cache_temp_roots": [str(RUNTIME / "temp"), "E:/Models/.cache/huggingface", "E:/Models/.cache/torch"]}
+           "cache_temp_roots": [str(RUNTIME / "temp"), (MODEL_ROOT / ".cache/huggingface").as_posix(), (MODEL_ROOT / ".cache/torch").as_posix()]}
     write_json(args.output, out)
     print(json.dumps({"status": out["status"], "plan": str(Path(args.output).resolve()), "planned_bytes": total}))
 
@@ -223,13 +228,16 @@ def setup_dirs():
     for name in ("apps", "envs", "temp", "workflows", "manifests", "outputs"):
         within(RUNTIME / name, RUNTIME).mkdir(parents=True, exist_ok=True)
     for name in ("huggingface", "torch"):
-        within(Path("E:/Models/.cache") / name, "E:/Models/.cache").mkdir(parents=True, exist_ok=True)
+        within(MODEL_ROOT / ".cache" / name, MODEL_ROOT / ".cache").mkdir(parents=True, exist_ok=True)
 
 
 @contextmanager
 def exclusive_download():
     """A crashed process releases the OS lock; a stale lock file is harmless."""
-    import msvcrt
+    if os.name == "nt":
+        import msvcrt
+    else:
+        import fcntl
     setup_dirs()
     lock = within(RUNTIME / "temp" / "seedvr2_download.lock", RUNTIME / "temp")
     with lock.open("a+b") as handle:
@@ -237,14 +245,20 @@ def exclusive_download():
             handle.write(b"0"); handle.flush()
         handle.seek(0)
         try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise RuntimeError("Another SeedVR deployment owns the download lock; no partial file opened") from None
         try:
             yield
         finally:
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def inspect_command(args):
@@ -670,8 +684,8 @@ def main():
     prepare.add_argument("--plan", required=True); prepare.add_argument("--input", required=True)
     prepare.add_argument("--output", required=True)
     prepare.add_argument("--workflow", default=str(Path(__file__).resolve().parents[1] / "workflows/seedvr2_video_v1.json"))
-    prepare.add_argument("--ffmpeg", default="E:/ComfyUI/ffmpeg.exe")
-    prepare.add_argument("--ffprobe", default="E:/ComfyUI/ffprobe.exe")
+    prepare.add_argument("--ffmpeg", default="E:/ComfyUI/ffmpeg.exe" if os.name == "nt" else executable_name("ffmpeg"))
+    prepare.add_argument("--ffprobe", default="E:/ComfyUI/ffprobe.exe" if os.name == "nt" else executable_name("ffprobe"))
     prepare.add_argument("--width", type=int, default=1280); prepare.add_argument("--height", type=int, default=720)
     prepare.add_argument("--frames", type=int, default=0); prepare.add_argument("--seed", type=int, default=20261024)
     prepare.add_argument("--base-url", default="http://127.0.0.1:8189")

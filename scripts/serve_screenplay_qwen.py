@@ -14,15 +14,19 @@ import uuid
 import wave
 
 ROOT=Path(__file__).resolve().parents[1]
-MODEL=Path('E:/Models/Factory/Qwen3-VL-2B-Instruct')
+sys.path.insert(0,str(ROOT/'backend'))
+from app.core.runtime_paths import models_root, runtime_root
+RUNTIME=runtime_root()
+MODELS=models_root()
+MODEL=MODELS/'Factory/Qwen3-VL-2B-Instruct'
 MODEL_ID='Qwen/Qwen3-VL-2B-Instruct'
 MAX_CONTEXT_TOKENS=10000
 MAX_PROMPT_TOKENS=6500
 SCRIPT_SHA=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 os.environ.update({'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','HF_HUB_DISABLE_TELEMETRY':'1',
- 'HF_HOME':'E:/Models/.cache/huggingface','TOKENIZERS_PARALLELISM':'false','OMP_NUM_THREADS':'4',
- 'TORCH_HOME':'E:/VideoFactoryRuntime/cache/screenplay_qwen/torch','CUDA_CACHE_PATH':'E:/VideoFactoryRuntime/cache/screenplay_qwen/cuda',
- 'TEMP':'E:/VideoFactoryRuntime/temp','TMP':'E:/VideoFactoryRuntime/temp'})
+ 'HF_HOME':(MODELS/'.cache/huggingface').as_posix(),'TOKENIZERS_PARALLELISM':'false','OMP_NUM_THREADS':'4',
+ 'TORCH_HOME':(RUNTIME/'cache/screenplay_qwen/torch').as_posix(),'CUDA_CACHE_PATH':(RUNTIME/'cache/screenplay_qwen/cuda').as_posix(),
+ 'TEMP':(RUNTIME/'temp').as_posix(),'TMP':(RUNTIME/'temp').as_posix()})
 sys.dont_write_bytecode=True
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -47,7 +51,7 @@ class TranscriptionRequest(BaseModel):
     model_config=ConfigDict(extra='forbid')
     audio_base64:str=Field(min_length=1,max_length=4_000_000)
 
-ASR_MODEL=Path('E:/Models/Factory/Whisper-base/base.pt')
+ASR_MODEL=MODELS/'Factory/Whisper-base/base.pt'
 ASR_SHA='ed3a0b6b1c0edf879ad9b11b1af5a0e6ab5db9205f891f668f8b0e6c6326e34e'
 
 @app.post('/factory/transcribe')

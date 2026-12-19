@@ -26,11 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'backend'))
 from app.schemas_routing import RuntimeJob, RuntimeReceipt
 from deployment_common import file_digest as digest
+from app.core.runtime_paths import executable_name, models_root, runtime_root
 
-# Runtime root: explicit override, else parent of the backend manifest root, else the Windows default.
-RUNTIME = Path(os.getenv('VIDEO_FACTORY_RUNTIME_ROOT')
-               or (Path(os.environ['VIDEO_FACTORY_RUNTIME_MANIFEST_ROOT']).parent
-                   if os.getenv('VIDEO_FACTORY_RUNTIME_MANIFEST_ROOT') else 'E:/VideoFactoryRuntime'))
+# Runtime root: explicit override, else parent of the backend manifest root, else the OS default.
+RUNTIME = runtime_root()
 MODEL_ID = 'latentsync-1.5'
 COMMIT = '02b975b9ade6f55644d4629e64a56cd36fc07f1d'
 
@@ -232,9 +231,9 @@ def main():
     mode.add_argument('--check-dependencies',action='store_true')
     parser.add_argument('--check-report',default=str(ROOT/'reports/e_drive_deployment/latentsync15_dependency_import.json'))
     parser.add_argument('--repo',default=str(RUNTIME/'apps/LatentSync-1.5'))
-    parser.add_argument('--model-dir',default='E:/Models/Factory/LatentSync-1.5')
-    parser.add_argument('--ffmpeg',default='E:/ComfyUI/ffmpeg.exe')
-    parser.add_argument('--ffprobe',default='E:/ComfyUI/ffprobe.exe')
+    parser.add_argument('--model-dir',default=(models_root()/'Factory/LatentSync-1.5').as_posix())
+    parser.add_argument('--ffmpeg',default='E:/ComfyUI/ffmpeg.exe' if os.name=='nt' else executable_name('ffmpeg'))
+    parser.add_argument('--ffprobe',default='E:/ComfyUI/ffprobe.exe' if os.name=='nt' else executable_name('ffprobe'))
     args = parser.parse_args()
     if args.check_dependencies:return dependency_check(args)
     job = RuntimeJob.model_validate_json(Path(args.job).read_text('utf-8-sig'))
@@ -256,7 +255,9 @@ def main():
             'source_manifest_sha256':sha(RUNTIME/'manifests/latentsync15_code.json'),
             'source_files_verified':119,'model_plan_sha256':sha(RUNTIME/'manifests/latentsync15_plan.json'),
             'model_components_verified':'all fixed plan files: exact size and complete pinned digest',
-            'requirements_sha256':sha(ROOT/'scripts/requirements-latentsync15-inference.txt')})
+            'requirements_sha256':(sha(requirements) if (requirements:=ROOT/'scripts/requirements-latentsync15-inference.txt').is_file() else None)})
+        if data['runtime']['requirements_sha256'] is None:
+            data['runtime']['requirements_note']='scripts/requirements-latentsync15-inference.txt is not shipped in this repository; not hashed'
         freeze=ROOT/'reports/e_drive_deployment/latentsync15_environment_freeze.txt'
         if freeze.is_file():
             data['runtime']['environment_freeze']={'path':str(freeze),'sha256':sha(freeze)}

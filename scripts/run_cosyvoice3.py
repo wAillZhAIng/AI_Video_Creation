@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'backend'))
 from app.schemas_routing import RuntimeJob, RuntimeReceipt
+from app.core.runtime_paths import manifest_root, models_root
 from deploy_cosyvoice3 import FILES, CODE_COMMIT, MATCHA_COMMIT, REVISION, digest, environment
 
 MODEL_ID = 'cosyvoice3-0.5b-2512'
@@ -104,7 +105,7 @@ def preflight(job, repo, model_dir):
     result = subprocess.run(['git', '-C', str(repo / 'third_party/Matcha-TTS'), 'rev-parse', 'HEAD'], capture_output=True, text=True,
                             shell=False, creationflags=0x08000000 if os.name == 'nt' else 0)
     if result.returncode or result.stdout.strip() != MATCHA_COMMIT:
-        provenance = Path(os.getenv('VIDEO_FACTORY_RUNTIME_MANIFEST_ROOT') or 'E:/VideoFactoryRuntime/manifests') / 'cosyvoice3_code.json'
+        provenance = manifest_root() / 'cosyvoice3_code.json'
         snapshot = json.loads(provenance.read_text(encoding='utf-8')).get('matcha_snapshot', {}) if provenance.exists() else {}
         if snapshot.get('commit') != MATCHA_COMMIT or snapshot.get('method') != 'official_fixed_commit_archive_each_Git_blob_verified' or len(snapshot.get('files', [])) != 107:
             raise ValueError('Matcha fixed submodule/snapshot provenance missing')
@@ -170,7 +171,7 @@ def main():
                                  'prompt_text_utf8': hashlib.sha256(prompt.encode()).hexdigest(), 'job_json': digest(args.job)}
         os.environ.update(environment())
         os.environ.update({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'HF_DATASETS_OFFLINE': '1',
-                           'MODELSCOPE_CACHE': 'E:/Models/.cache/modelscope', 'MODELSCOPE_OFFLINE': '1',
+                           'MODELSCOPE_CACHE': (models_root() / '.cache/modelscope').as_posix(), 'MODELSCOPE_OFFLINE': '1',
                            'TOKENIZERS_PARALLELISM': 'false', 'OMP_NUM_THREADS': '2', 'MKL_NUM_THREADS': '2'})
         if device == 'cpu': os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
         # Fail closed if any library attempts an implicit network retrieval.

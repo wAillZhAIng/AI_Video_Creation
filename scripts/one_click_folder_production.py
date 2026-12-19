@@ -15,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
-DEFAULT_ROOT = Path(r"D:\脚本")
+DEFAULT_ROOT = Path(os.environ.get("VIDEO_FACTORY_SCRIPT_FOLDER") or (r"D:\脚本" if os.name == "nt" else Path.home() / "脚本"))
 DEFAULT_API = os.environ.get("VIDEO_FACTORY_API_URL", "http://127.0.0.1:8765").rstrip("/")
 DEFAULT_STATE_FILE = Path(__file__).resolve().parents[1] / "data" / "folder_production_state.json"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
